@@ -22,12 +22,37 @@ extern crate lazy_static;
 
 pub use snarkvm_console_network_environment as environment;
 pub use snarkvm_console_network_environment::*;
+pub use snarkvm_parameters::PROTOCOL_CONTROLS_PROGRAM_SOURCE;
 
 mod helpers;
 pub use helpers::*;
 
-mod canary_v0;
-pub use canary_v0::*;
+/// Checks `file` against the shipped proving key file for `credits.aleo/{$function_name}` in the
+/// `snarkvm_parameters` module `$network`, as `Network::verify_credits_proving_key_file` does.
+macro_rules! verify_credits_proving_key_file {
+    ($network:ident, $function_name:expr, $file:expr) => {{
+        use snarkvm_parameters::$network::*;
+        match $function_name {
+            "bond_public" => BondPublicProver::verify_bytes($file)?,
+            "bond_validator" => BondValidatorProver::verify_bytes($file)?,
+            "unbond_public" => UnbondPublicProver::verify_bytes($file)?,
+            "claim_unbond_public" => ClaimUnbondPublicProver::verify_bytes($file)?,
+            "set_validator_state" => SetValidatorStateProver::verify_bytes($file)?,
+            "transfer_private" => TransferPrivateProver::verify_bytes($file)?,
+            "transfer_public" => TransferPublicProver::verify_bytes($file)?,
+            "transfer_public_as_signer" => TransferPublicAsSignerProver::verify_bytes($file)?,
+            "transfer_private_to_public" => TransferPrivateToPublicProver::verify_bytes($file)?,
+            "transfer_public_to_private" => TransferPublicToPrivateProver::verify_bytes($file)?,
+            "join" => JoinProver::verify_bytes($file)?,
+            "split" => SplitProver::verify_bytes($file)?,
+            "fee_private" => FeePrivateProver::verify_bytes($file)?,
+            "fee_public" => FeePublicProver::verify_bytes($file)?,
+            "upgrade" => UpgradeProver::verify_bytes($file)?,
+            function_name => bail!("'credits.aleo/{function_name}' has no proving key file"),
+        }
+        Ok(())
+    }};
+}
 
 mod consensus_heights;
 pub use consensus_heights::*;
@@ -39,12 +64,17 @@ mod testnet_v0;
 
 pub use testnet_v0::*;
 
+/// Seals [`Network`]. Only the networks of this crate implement it.
+mod sealed {
+    pub trait Sealed {}
+}
+
 pub mod prelude {
+    #[doc(no_inline)]
+    pub use crate::environment::prelude::*;
     #[cfg(feature = "wasm")]
     pub use crate::get_or_init_consensus_version_heights;
     pub use crate::{
-        CANARY_V0_CONSENSUS_VERSION_HEIGHTS,
-        CanaryV0,
         ConsensusVersion,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
@@ -54,10 +84,10 @@ pub mod prelude {
         TestnetV0,
         consensus_config_value,
         consensus_config_value_by_version,
-        environment::prelude::*,
     };
 }
 
+#[doc(no_inline)]
 pub use crate::environment::prelude::*;
 
 use snarkvm_algorithms::{
@@ -68,8 +98,10 @@ use snarkvm_algorithms::{
 };
 use snarkvm_console_algorithms::{BHP512, BHP1024, Poseidon2, Poseidon4, Poseidon8};
 use snarkvm_console_collections::merkle_tree::{MerklePath, MerkleTree};
-use snarkvm_console_types::{Field, Group, Scalar};
+use snarkvm_console_types::{Field, Group, GroupWindowTable, Scalar};
 use snarkvm_curves::PairingEngine;
+
+use snarkvm_algorithms::polycommit::kzg10::UniversalParams;
 
 use indexmap::IndexMap;
 use std::sync::{Arc, OnceLock};
@@ -90,11 +122,16 @@ pub type FiatShamirParameters<N> = <FiatShamir<N> as AlgebraicSponge<Fq<N>, 2>>:
 pub(crate) type VarunaProvingKey<N> = CircuitProvingKey<<N as Environment>::PairingCurve, VarunaHidingMode>;
 pub(crate) type VarunaVerifyingKey<N> = CircuitVerifyingKey<<N as Environment>::PairingCurve>;
 
-/// A list of consensus versions and their corresponding block heights.
+/// Explicitly configured or test consensus version heights, shared across networks.
+///
+/// The `wasm` feature needs this static for its `get_or_init_consensus_version_heights` API.
+#[cfg(any(test, feature = "dev-network", feature = "wasm"))]
 static CONSENSUS_VERSION_HEIGHTS: OnceLock<[(ConsensusVersion, u32); NUM_CONSENSUS_VERSIONS]> = OnceLock::new();
 
+/// This trait is sealed. Only snarkVM implements it.
 pub trait Network:
-    'static
+    crate::sealed::Sealed
+    + 'static
     + Environment
     + Copy
     + Clone
@@ -109,6 +146,8 @@ pub trait Network:
     + Sync
 {
     /// The network ID.
+    ///
+    /// ID 2 is taken: the retired Canary network used it, and its blocks and keys exist. Do not reuse it.
     const ID: u16;
     /// The (long) network name.
     const NAME: &'static str;
@@ -135,12 +174,7 @@ pub trait Network:
     /// This value represents the absolute upper bound on all ALEO created over the lifetime of the network.
     const MAX_SUPPLY: u64 = 5_000_000_000_000_000; // 5B credits
     /// The block height that upper bounds the total supply of Aleo credits to 5 billion.
-    #[cfg(not(feature = "test"))]
     const MAX_SUPPLY_LIMIT_HEIGHT: u32 = 263_527_685;
-    /// The block height that upper bounds the total supply of Aleo credits to 5 billion.
-    /// This is deliberately set to a low value for testing purposes only.
-    #[cfg(feature = "test")]
-    const MAX_SUPPLY_LIMIT_HEIGHT: u32 = 5;
     /// The cost in microcredits per byte for the deployment transaction.
     const DEPLOYMENT_FEE_MULTIPLIER: u64 = 1_000; // 1 millicredit per byte
     /// The multiplier in microcredits for each command in the constructor.
@@ -152,12 +186,12 @@ pub trait Network:
     /// The cost in microcredits per constraint for the deployment transaction.
     const SYNTHESIS_FEE_MULTIPLIER: u64 = 25; // 25 microcredits per constraint
     /// The maximum number of variables in a deployment. This limit was enforced at the transaction level up to
-    /// consensus version V16 (inclusive), skipped at V18 in favor of a block-wide synthesis limit, and
+    /// consensus version V17 (inclusive), skipped at V18 in favor of a block-wide synthesis limit, and
     /// replaced by `MAX_DEPLOYMENT_VARIABLES_V2` from V19. This corresponds to ~0.5 second single-threaded
     /// runtime at mainnet launch reference validator hardware.
     const MAX_DEPLOYMENT_VARIABLES: u64 = 1 << 21; // 2,097,152 variables
     /// The maximum number of constraints in a deployment. This limit was enforced at the transaction level up to
-    /// consensus version V16 (inclusive), skipped at V18 in favor of a block-wide synthesis limit, and
+    /// consensus version V17 (inclusive), skipped at V18 in favor of a block-wide synthesis limit, and
     /// replaced by `MAX_DEPLOYMENT_CONSTRAINTS_V2` from V19. This corresponds to ~0.5 second single-threaded
     /// runtime at mainnet launch reference validator hardware.
     const MAX_DEPLOYMENT_CONSTRAINTS: u64 = 1 << 21; // 2,097,152 constraints
@@ -203,12 +237,7 @@ pub trait Network:
     /// The expected time per block in seconds.
     const BLOCK_TIME: u16 = 10;
     /// The number of blocks per epoch.
-    #[cfg(not(feature = "test"))]
     const NUM_BLOCKS_PER_EPOCH: u32 = 3600 / Self::BLOCK_TIME as u32; // 360 blocks == ~1 hour
-    /// The number of blocks per epoch.
-    /// This is deliberately set to a low value for testing purposes only.
-    #[cfg(feature = "test")]
-    const NUM_BLOCKS_PER_EPOCH: u32 = 10;
 
     /// The maximum number of entries in data.
     const MAX_DATA_ENTRIES: usize = 32;
@@ -245,8 +274,8 @@ pub trait Network:
         (ConsensusVersion::V14, 512_000),   // 512 kB
         (ConsensusVersion::V16, 2_048_000), // 2048 kB
     ];
-    /// The maximum number of mappings in a program.
-    const MAX_MAPPINGS: usize = 31;
+    /// A list of consensus versions and their corresponding maximum number of mappings in a program.
+    const MAX_MAPPINGS: [(ConsensusVersion, usize); 2] = [(ConsensusVersion::V1, 31), (ConsensusVersion::V22, 128)];
     /// The maximum number of functions in a program.
     const MAX_FUNCTIONS: usize = 31;
     /// The maximum number of structs in a program.
@@ -319,25 +348,30 @@ pub trait Network:
     //  Decreasing this value will break backwards compatibility of serialization without explicit
     //  declaration of migration based on round number rather than block height.
     //  Increasing this value will require a migration to prevent forking during network upgrades.
-    const MAX_CERTIFICATES: [(ConsensusVersion, u16); 5];
+    const MAX_CERTIFICATES: [(ConsensusVersion, u16); 6];
 
     /// Returns the list of consensus versions.
     #[allow(non_snake_case)]
-    #[cfg(not(any(test, feature = "test", feature = "test_consensus_heights")))]
+    #[cfg(not(any(test, feature = "dev-network")))]
     fn CONSENSUS_VERSION_HEIGHTS() -> &'static [(ConsensusVersion, u32); NUM_CONSENSUS_VERSIONS] {
-        // Initialize the consensus version heights directly from the constant.
-        CONSENSUS_VERSION_HEIGHTS.get_or_init(|| Self::_CONSENSUS_VERSION_HEIGHTS)
+        // Explicit WebAssembly heights override the network defaults.
+        #[cfg(feature = "wasm")]
+        if let Some(heights) = CONSENSUS_VERSION_HEIGHTS.get() {
+            return heights;
+        }
+        // A cache shared across networks would give them all the first reader's heights.
+        &Self::_CONSENSUS_VERSION_HEIGHTS
     }
     /// Returns the list of test consensus versions.
     #[allow(non_snake_case)]
-    #[cfg(any(test, feature = "test", feature = "test_consensus_heights"))]
+    #[cfg(any(test, feature = "dev-network"))]
     fn CONSENSUS_VERSION_HEIGHTS() -> &'static [(ConsensusVersion, u32); NUM_CONSENSUS_VERSIONS] {
         CONSENSUS_VERSION_HEIGHTS.get_or_init(load_test_consensus_heights)
     }
 
     /// A set of incrementing consensus version heights used for tests.
     #[allow(non_snake_case)]
-    #[cfg(any(test, feature = "test", feature = "test_consensus_heights"))]
+    #[cfg(any(test, feature = "dev-network"))]
     const TEST_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CONSENSUS_VERSIONS] =
         TEST_CONSENSUS_VERSION_HEIGHTS;
     /// Returns the consensus version which is active at the given height.
@@ -381,6 +415,12 @@ pub trait Network:
         Self::MAX_CERTIFICATES.last().expect("MAX_CERTIFICATES must have at least one entry").1
     }
 
+    /// Returns the last `MAX_MAPPINGS` value.
+    #[allow(non_snake_case)]
+    fn LATEST_MAX_MAPPINGS() -> usize {
+        Self::MAX_MAPPINGS.last().expect("MAX_MAPPINGS must have at least one entry").1
+    }
+
     /// Returns the last `MAX_PROGRAM_SIZE` value.
     #[allow(non_snake_case)]
     fn LATEST_MAX_PROGRAM_SIZE() -> usize {
@@ -421,6 +461,24 @@ pub trait Network:
     /// Returns the verifying key for the given function name in `credits.aleo`.
     fn get_credits_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
 
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    /// Loading requires a native build with `filesystem`. Other builds can verify and insert a
+    /// caller-supplied key. A failed load leaves the cache unset and can be retried.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>>;
+
+    /// Checks that `file` is the shipped proving key file for `aleo_protocol_controls.aleo/{function_name}`,
+    /// by its size and checksum. The file is a version byte, then the key.
+    fn verify_protocol_controls_proving_key_file(function_name: &str, file: &[u8]) -> Result<()>;
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
+
+    /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`, by its size and
+    /// checksum. The file is a version byte, then the key.
+    fn verify_credits_proving_key_file(function_name: &str, _file: &[u8]) -> Result<()> {
+        bail!("{} has no proving key file for 'credits.aleo/{function_name}'", Self::NAME)
+    }
+
     #[cfg(not(feature = "wasm"))]
     /// Returns the `proving key` for the inclusion_v0 circuit.
     fn inclusion_v0_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
@@ -442,6 +500,14 @@ pub trait Network:
     /// Returns the `verifying key` for the inclusion circuit.
     fn inclusion_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
 
+    /// Sets the inclusion proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
+    /// must be the shipped inclusion proving key file, which this checks by its size and checksum. Call it before
+    /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
+    /// does not hold the powers the key needs. A failed load leaves the key unset.
+    fn load_inclusion_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        bail!("{} cannot load its inclusion proving key against an SRS", Self::NAME)
+    }
+
     #[cfg(not(feature = "wasm"))]
     /// Returns the `proving key` for the translation circuit.
     fn translation_credits_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
@@ -458,6 +524,14 @@ pub trait Network:
 
     /// Returns the scalar multiplication on the generator `G`.
     fn g_scalar_multiply(scalar: &Scalar<Self>) -> Group<Self>;
+
+    /// Returns the scalar multiplication on the generator `G`, for a public `scalar`.
+    ///
+    /// Its table lookups depend on the digits of `scalar`, so it takes only public scalars. Secret scalars keep
+    /// `g_scalar_multiply`.
+    fn g_scalar_multiply_public(scalar: &Scalar<Self>) -> Group<Self> {
+        Self::g_scalar_multiply(scalar)
+    }
 
     /// Returns the Varuna universal prover.
     fn varuna_universal_prover() -> &'static UniversalProver<Self::PairingCurve>;
@@ -639,6 +713,40 @@ pub trait Network:
 
     /// Returns the Poseidon path hasher for dynamic records (rate 2).
     fn dynamic_record_path_hasher() -> &'static Poseidon2<Self>;
+}
+
+/// Loads and caches the protocol controls proving key. A failed load leaves the cache unset.
+#[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+fn load_protocol_controls_proving_key<'a, N: Environment>(
+    cache: &'a OnceLock<Arc<VarunaProvingKey<N>>>,
+    lock: &std::sync::Mutex<()>,
+    load_bytes: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<&'a Arc<VarunaProvingKey<N>>> {
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    // Serialize loads so concurrent callers do not decode several copies of the large key.
+    let _guard = lock.lock().map_err(|_| anyhow!("The protocol controls proving key load lock is poisoned"))?;
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    let file = load_bytes()?;
+    let Some((&1, mut bytes)) = file.split_first() else { bail!("The proving key file is not version 1") };
+    let key = VarunaProvingKey::<N>::read_le(&mut bytes)?;
+    ensure!(bytes.is_empty(), "{} bytes follow the proving key", bytes.len());
+    Ok(cache.get_or_init(|| Arc::new(key)))
+}
+
+/// Reads the proving key in the file `file`, sharing its committer key's powers with `srs`.
+fn read_proving_key_with_srs<N: Environment>(
+    file: &[u8],
+    srs: &UniversalParams<N::PairingCurve>,
+) -> Result<VarunaProvingKey<N>> {
+    // The first byte is the encoded version.
+    let Some((&1, mut bytes)) = file.split_first() else { bail!("The proving key file is not version 1") };
+    let key = VarunaProvingKey::<N>::read_le_with_srs(&mut bytes, srs)?;
+    ensure!(bytes.is_empty(), "{} bytes follow the proving key", bytes.len());
+    Ok(key)
 }
 
 /// Returns the consensus version heights, initializing them if necessary.

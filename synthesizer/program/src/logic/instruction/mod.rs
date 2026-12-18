@@ -25,7 +25,7 @@ pub use operation::*;
 mod bytes;
 mod parse;
 
-use crate::{FinalizeRegistersState, FinalizeStoreTrait, RegistersCircuit, RegistersSigner, StackTrait, instruction};
+use crate::{FinalizeRegistersState, FinalizeStoreTrait, RegistersCircuit, RegistersSigner, StackTrait};
 use console::{
     network::Network,
     prelude::{
@@ -55,6 +55,7 @@ use console::{
 };
 use snarkvm_synthesizer_error::*;
 
+#[doc(hidden)]
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Instruction<N: Network> {
     /// Compute the absolute value of `first`, checking for overflow, and storing the outcome in `destination`.
@@ -333,6 +334,7 @@ pub enum Instruction<N: Network> {
 ///         Self::Div(instruction) => write!(f, "{} {};", self.opcode(), instruction),
 ///     }
 /// ```
+#[doc(hidden)]
 #[macro_export]
 macro_rules! instruction {
     // A variant **with** curly braces:

@@ -13,54 +13,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![allow(clippy::type_complexity)]
-
 #[macro_use]
 extern crate criterion;
 
 use snarkvm_console::{
     account::*,
     network::{MainnetV0, Network},
-    program::{Plaintext, Record, Value},
+    program::Value,
 };
-use snarkvm_ledger_block::Transition;
-use snarkvm_ledger_store::ConsensusStore;
-use snarkvm_synthesizer::{VM, program::Program};
+use snarkvm_synthesizer::program::Program;
 
-use aleo_std::StorageMode;
 use criterion::Criterion;
-use indexmap::IndexMap;
 
-#[cfg(not(feature = "rocks"))]
-type LedgerType = snarkvm_ledger_store::helpers::memory::ConsensusMemory<MainnetV0>;
-#[cfg(feature = "rocks")]
-type LedgerType = snarkvm_ledger_store::helpers::rocksdb::ConsensusDB<MainnetV0>;
+mod transaction_common;
 
 /// Fixed RNG seed so benchmark inputs are reproducible across CI runs.
 const BENCH_RNG_SEED: u64 = 0xB34D_CAFE_CDEC_0123;
-
-fn initialize_vm<R: Rng + CryptoRng>(
-    private_key: &PrivateKey<MainnetV0>,
-    rng: &mut R,
-) -> (VM<MainnetV0, LedgerType>, Vec<Record<MainnetV0, Plaintext<MainnetV0>>>) {
-    // Initialize the VM.
-    let vm = VM::from(ConsensusStore::open(StorageMode::new_test(None)).unwrap()).unwrap();
-
-    // Initialize the genesis block.
-    let genesis = vm.genesis_beacon(private_key, rng).unwrap();
-
-    // Fetch the unspent records.
-    let records = genesis.transitions().cloned().flat_map(Transition::into_records).collect::<IndexMap<_, _>>();
-
-    // Select a record to spend.
-    let view_key = ViewKey::try_from(private_key).unwrap();
-    let records = records.values().map(|record| record.decrypt(&view_key).unwrap()).collect();
-
-    // Update the VM.
-    vm.add_next_block(&genesis).unwrap();
-
-    (vm, records)
-}
 
 fn deploy(c: &mut Criterion) {
     let rng = &mut TestRng::fixed(BENCH_RNG_SEED);
@@ -69,12 +37,16 @@ fn deploy(c: &mut Criterion) {
     let private_key = PrivateKey::<MainnetV0>::new(rng).unwrap();
 
     // Initialize the VM.
-    let (vm, records) = initialize_vm(&private_key, rng);
+    let (ledger, records) = transaction_common::initialize_vm(&private_key, rng);
+    let vm = ledger.vm();
 
     // Create a sample program.
     let program = Program::<MainnetV0>::from_str(
         r"
 program helloworld.aleo;
+
+constructor:
+    assert.eq edition 0u16;
 
 function hello:
     input r0 as u32.private;
@@ -91,7 +63,10 @@ function hello:
 
     let transaction = vm.deploy(&private_key, &program, Some(records[0].clone()), 600000, None, rng).unwrap();
 
-    c.bench_function("Transaction::Deploy - verify", |b| {
+    // `check_transaction` caches each transaction it accepts and skips proof verification on a
+    // repeat, so every `cached_verify` benchmark times a cache hit after its first iteration.
+    // `verify_transaction.rs` times verification itself.
+    c.bench_function("Transaction::Deploy - cached_verify", |b| {
         b.iter(|| vm.check_transaction(&transaction, None, rng).unwrap())
     });
 }
@@ -104,7 +79,8 @@ fn execute(c: &mut Criterion) {
     let address = Address::try_from(&private_key).unwrap();
 
     // Initialize the VM.
-    let (vm, records) = initialize_vm(&private_key, rng);
+    let (ledger, records) = transaction_common::initialize_vm(&private_key, rng);
+    let vm = ledger.vm();
 
     {
         // Prepare the inputs.
@@ -121,18 +97,6 @@ fn execute(c: &mut Criterion) {
         // Authorize the fee.
         let fee_authorization = vm.authorize_fee_public(&private_key, 300000, 1000, execution_id, rng).unwrap();
 
-        // c.bench_function("Transaction::Execute(transfer_public)", |b| {
-        //     b.iter(|| {
-        //         vm.execute_authorization(
-        //             execute_authorization.replicate(),
-        //             Some(fee_authorization.replicate()),
-        //             None,
-        //             rng,
-        //         )
-        //         .unwrap();
-        //     })
-        // });
-
         let transaction = vm
             .execute_authorization(execute_authorization.replicate(), Some(fee_authorization.replicate()), None, rng)
             .unwrap();
@@ -147,8 +111,8 @@ fn execute(c: &mut Criterion) {
             })
         });
 
-        // Bench the execution of transfer_public.
-        c.bench_function("Transaction::Execute(transfer_public) - verify", |b| {
+        // Bench a cache hit in check_transaction for transfer_public.
+        c.bench_function("Transaction::Execute(transfer_public) - cached_verify", |b| {
             b.iter(|| vm.check_transaction(&transaction, None, rng).unwrap())
         });
     }
@@ -170,19 +134,6 @@ fn execute(c: &mut Criterion) {
         // Authorize the fee.
         let fee_authorization = vm.authorize_fee_public(&private_key, 300000, 1000, execution_id, rng).unwrap();
 
-        // Bench the execution of transfer_private.
-        // c.bench_function("Transaction::Execute(transfer_private)", |b| {
-        //     b.iter(|| {
-        //         vm.execute_authorization(
-        //             execute_authorization.replicate(),
-        //             Some(fee_authorization.replicate()),
-        //             None,
-        //             rng,
-        //         )
-        //         .unwrap();
-        //     })
-        // });
-
         let transaction = vm
             .execute_authorization(execute_authorization.replicate(), Some(fee_authorization.replicate()), None, rng)
             .unwrap();
@@ -197,8 +148,8 @@ fn execute(c: &mut Criterion) {
             })
         });
 
-        // Bench the check_transaction method.
-        c.bench_function("Transaction::Execute(transfer_private) - verify", |b| {
+        // Bench a cache hit in check_transaction for transfer_private.
+        c.bench_function("Transaction::Execute(transfer_private) - cached_verify", |b| {
             b.iter(|| vm.check_transaction(&transaction, None, rng).unwrap())
         });
     }

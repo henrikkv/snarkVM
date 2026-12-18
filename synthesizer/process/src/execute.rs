@@ -24,14 +24,18 @@ impl<N: Network> Process<N> {
         authorization: Authorization<N>,
         rng: &mut R,
     ) -> Result<(Response<N>, Trace<N>), ProcessExecError> {
-        let timer = timer!("Process::execute");
+        let timer = timing_span!("Process::execute").entered();
 
         // Retrieve the main request (without popping it).
         let request = authorization.peek_next()?;
         // Construct the locator.
         let locator = Locator::new(*request.program_id(), *request.function_name());
+        // A root request has no caller, so it cannot be dynamic.
+        if request.is_dynamic() {
+            return Err(anyhow!("The root request for '{locator}' is flagged dynamic").into());
+        }
 
-        dev_println!("{}", format!(" • Executing '{locator}'...",));
+        trace!("Executing '{locator}'...");
 
         // The root request does not have a caller.
         let caller = None;
@@ -41,9 +45,11 @@ impl<N: Network> Process<N> {
         let trace = Arc::new(RwLock::new(Trace::new()));
         // Initialize the translations.
         let translations = Arc::new(RwLock::new(Vec::new()));
+        // Retrieve the number of requests, which `execute_function` consumes.
+        let num_requests = authorization.len();
         // Initialize the call stack.
         let call_stack = CallStack::execute(authorization, trace.clone(), translations)?;
-        lap!(timer, "Initialize call stack");
+        timing_event!("Initialize call stack");
 
         // Retrieve the stack.
         let stack = self.get_stack(request.program_id())?;
@@ -51,17 +57,25 @@ impl<N: Network> Process<N> {
         let Some(response) = stack.execute_function::<A, R>(call_stack, caller, root_tvk, rng)? else {
             return Err(anyhow!("Response should be present in `Execute` mode.").into());
         };
-        lap!(timer, "Execute the function");
+        timing_event!("Execute the function");
 
         // Extract the trace.
         let mut trace = Arc::try_unwrap(trace).unwrap().into_inner();
         if !A::is_in_simulate_mode() && trace.transitions().is_empty() {
             return Err(anyhow!("Execution of '{locator}' is empty").into());
         }
+        // Ensure every request was used.
+        if trace.transitions().len() != num_requests {
+            return Err(anyhow!(
+                "Execution of '{locator}' used {} of its {num_requests} requests",
+                trace.transitions().len()
+            )
+            .into());
+        }
         // Construct the call graph.
         trace.construct_call_graph(self)?;
 
-        finish!(timer);
+        drop(timer);
         Ok((response, trace))
     }
 }

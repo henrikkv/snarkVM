@@ -6,7 +6,7 @@
 - Scope out necessary tests ahead of time.
 - If uncertain, ask.
 - Think very hard in your planning process.
-- New files, crates, dependencies, abstractions, traits, or error types require approval.
+- New files, crates, dependencies, traits, or error types require approval.
 
 ## Architecture
 
@@ -29,7 +29,8 @@ snarkVM is a virtual machine for zero-knowledge proof execution on the Aleo bloc
 
 ## Rules
 - All changes must be backwards compatible — no consensus forks.
-- New files, crates, dependencies, abstractions, or traits require approval.
+- New files, crates, dependencies, traits, or error types require approval.
+- Do not add cargo features without explicit sign-off.
 - `unwrap`s must have a comment justifying why they can't panic.
 
 ### Forking Risk
@@ -46,15 +47,39 @@ There are deployed versions of this software in the wild. Changes that alter con
 
 See @CONTRIBUTING.md for detailed memory and performance guidelines.
 
+## Code comments
+
+Comments must describe the state of the code today -- not a previous state or an
+alternative state.
+
+Exception: Comments may describe an alternative possible state of the code,
+*if* they are documenting a hazard that a future developer may otherwise walk into.
+
+Comments must not describe the rationale for a change.
+
+**Rationale may appear in: the commit message and the pull request.**
+You may self-comment on your own github pull request at select positions in the code to aide reviewers.
+
+Comments must help someone who has never heard of this change you are making.
+
+Comments must not state the obvious. Comments that explain what attributes
+do or how language constructs work are unhelpful.
+
 ## Testing
 
 **Synthesizer tests are slow** — run only the specific test function.
-Use `--features test,dev_println` for integration tests.
+Plain `cargo test` runs only the fast tier. A synthesizer test's tier is its `#[ignore]` reason (`"slow"`,
+`"memory intensive"` or `"old version"`) and its path: memory-intensive tests sit in a `memory_intensive`
+module, and old-version tests under `vm::tests::old_versions`. See "Synthesizer test tiers" in
+`CI.md`. Set `RUST_LOG` (e.g. `snarkvm=debug,timing=trace`) to print their events and timings.
 
 ```bash
 cargo test -p <crate>                                           # Run crate tests
-cargo test -p <crate> -- test_name                              # Run specific test
-cargo test -p snarkvm-synthesizer --features test,dev_println   # Integration tests
+cargo test -p <crate> -- --include-ignored test_name            # Run specific test, even if ignored
+cargo test -p snarkvm-synthesizer --lib -- --include-ignored --skip ::memory_intensive:: --skip ::old_versions::  # Fast and slow tiers
+cargo test -p snarkvm-synthesizer --lib -- --ignored ::memory_intensive:: --test-threads 2  # Memory-intensive tier
+cargo test -p snarkvm-synthesizer --lib --release -- --ignored ::old_versions::  # Old-version tier
+cargo test -p snarkvm-synthesizer --test '*'                    # Integration tests
 ```
 
 ## Validation
@@ -67,8 +92,8 @@ cargo +nightly-2026-04-02 fmt --check
 cargo test -p <crate>
 ```
 
-Clippy warnings are errors. Formatting requires the nightly `.circleci/config.yml` pins as
-`fmt_nightly` (`cargo +nightly-2026-04-02 fmt --all` to fix) -- `.rustfmt.toml` uses
+Clippy warnings are errors. Formatting requires the nightly `.github/workflows/ci.yml` pins as
+`FMT_TOOLCHAIN` (`cargo +nightly-2026-04-02 fmt --all` to fix) -- `.rustfmt.toml` uses
 nightly-only options, and plain `cargo fmt` drops them silently rather than refusing.
 
 Pre-commit hook runs workspace-wide: `cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo +nightly-2026-04-02 fmt --all -- --check`
@@ -78,6 +103,12 @@ Pre-commit hook runs workspace-wide: `cargo clippy --workspace --all-targets --a
 - Stage with `git add` only if requested.
 - Run `cargo +nightly-2026-04-02 fmt --all` before staging.
 
+## Pull requests
+- Follow `.github/PULL_REQUEST_TEMPLATE.md`.
+- Write the PR README in Simplified Technical English. Use short sentences, the active voice, and one idea per sentence.
+- Keep the pull request description succinct and DRY.
+- Explain each commit in one line.
+
 ## Style
 - One blank line between functions.
 - No trailing whitespace.
@@ -85,7 +116,7 @@ Pre-commit hook runs workspace-wide: `cargo clippy --workspace --all-targets --a
 - Match existing file patterns exactly — if the file uses `Self::`, you use `Self::`.
 - Comments must be concise, complete, punctuated sentences.
 - `#![forbid(unsafe_code)]` in all crates unless approved.
-- License header required (enforced by `build.rs`).
+- License header required (enforced by `scripts/check_sources.py`).
 
 ## Review Checklist
 

@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 #![cfg_attr(test, allow(clippy::assertions_on_result_states))]
+#![warn(clippy::cast_possible_truncation)]
 
 extern crate snarkvm_console_types_scalar as console;
 
@@ -29,7 +30,7 @@ pub mod ternary;
 #[cfg(test)]
 use console::{TestRng, Uniform};
 #[cfg(test)]
-use snarkvm_circuit_environment::{assert_count, assert_output_mode, assert_scope, count, output_mode};
+use snarkvm_circuit_environment::assert_scope;
 
 use snarkvm_circuit_environment::prelude::*;
 use snarkvm_circuit_types_boolean::Boolean;
@@ -52,6 +53,10 @@ impl<E: Environment> Inject for Scalar<E> {
     type Primitive = console::Scalar<E::Network>;
 
     /// Initializes a scalar circuit from a console scalar.
+    ///
+    /// Note: The scalar is stored as a base field element, and is not range-checked on injection.
+    /// Callers must convert the scalar to bits during synthesis, which enforces that it is less than
+    /// the scalar field modulus. Otherwise, a prover can assign any base field element to it.
     fn new(mode: Mode, scalar: Self::Primitive) -> Self {
         debug_assert!(console::Scalar::<E::Network>::size_in_bits() < console::Field::<E::Network>::size_in_bits());
 
@@ -83,7 +88,7 @@ impl<E: Environment> Eject for Scalar<E> {
 impl<E: Environment> Parser for Scalar<E> {
     /// Parses a string into a scalar circuit.
     #[inline]
-    fn parse(string: &str) -> ParserResult<Self> {
+    fn parse(string: &str) -> ParserResult<'_, Self> {
         // Parse the scalar from the string.
         let (string, scalar) = console::Scalar::parse(string)?;
         // Parse the mode from the string.

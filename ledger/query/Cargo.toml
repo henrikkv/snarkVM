@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-ledger-query"
-version = "4.11.0"
+version = "5.1.0"
 authors = ["The Aleo Team <hello@aleo.org>"]
 description = "A query for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -20,16 +20,6 @@ edition = "2024"
 [features]
 default = ["query"]
 async = ["dep:reqwest"]
-serial = [
-  "snarkvm-console/serial",
-  "snarkvm-ledger-store/serial",
-  "snarkvm-synthesizer-program/serial",
-]
-wasm = [
-  "snarkvm-console/wasm",
-  "snarkvm-ledger-store/wasm",
-  "snarkvm-synthesizer-program/wasm",
-]
 query = [
   "dep:snarkvm-ledger-block",
   "dep:snarkvm-ledger-store",
@@ -39,6 +29,7 @@ query = [
 
 [dependencies.snarkvm-console]
 workspace = true
+features = ["network", "program", "types"]
 
 [dependencies.snarkvm-ledger-block]
 workspace = true
@@ -77,12 +68,16 @@ default-features = false
 features = ["json", "rustls"]
 optional = true
 
-[target.'cfg(target_arch="wasm32")'.dependencies.ureq]
+[target.'cfg(target_family="wasm")'.dependencies.ureq]
 workspace = true
 features = ["json", "gzip"]
 optional = true
 
-[target.'cfg(not(target_arch="wasm32"))'.dependencies.ureq]
+[target.'cfg(not(target_family="wasm"))'.dependencies.ureq]
 workspace = true
 features = ["json", "gzip", "rustls"]
 optional = true
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["rt"]

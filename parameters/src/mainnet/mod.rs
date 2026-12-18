@@ -81,7 +81,7 @@ impl_remote!(ShiftedDegree27, REMOTE_URLS, "resources/", "shifted-powers-of-beta
 impl_local!(Gamma, "resources/", "powers-of-beta-gamma", "usrs");
 // Negative Powers of Beta in G2
 impl_local!(NegBeta, "resources/", "neg-powers-of-beta", "usrs");
-// Negative Powers of Beta in G2
+// Beta times the generator of G2
 impl_local!(BetaH, "resources/", "beta-h", "usrs");
 
 // BondPublic
@@ -238,6 +238,10 @@ macro_rules! insert_key {
     }};
 }
 
+// Protocol controls
+impl_remote!(ProtocolControlsSubmitVotesProver, REMOTE_URLS, "resources/", "submit_votes", "prover", "aleo_protocol_controls");
+impl_local!(ProtocolControlsSubmitVotesVerifier, "resources/", "submit_votes", "verifier", "aleo_protocol_controls");
+
 // Inclusion
 impl_remote!(InclusionV0Prover, REMOTE_URLS, "resources/", "inclusion", "prover", "credits_v0");
 impl_local!(InclusionV0Verifier, "resources/", "inclusion", "verifier", "credits_v0");
@@ -274,6 +278,44 @@ mod tests {
     use wasm_bindgen_test::*;
     wasm_bindgen_test_configure!(run_in_browser);
 
+    #[cfg(all(feature = "filesystem", not(feature = "wasm"), not(target_env = "sgx")))]
+    #[test]
+    fn test_lock_download_waits_for_holder() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("Failed to create a temporary directory");
+        let file_path = directory.path().join("inclusion.prover");
+        let holder = InclusionProver::lock_download(&file_path).expect("Failed to take the download lock");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lock = InclusionProver::lock_download(&file_path);
+            sender.send(()).expect("Failed to signal the test thread");
+            lock
+        });
+
+        assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err(), "The waiter took a held lock");
+        drop(holder);
+        assert!(receiver.recv_timeout(Duration::from_secs(10)).is_ok(), "The waiter did not take a released lock");
+        assert!(waiter.join().expect("The waiter panicked").is_some());
+    }
+
+    #[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+    #[test]
+    fn test_verify_bytes() {
+        use crate::errors::ParameterError;
+
+        let bytes = FeePublicProver::load_bytes().expect("Failed to load fee_public prover");
+        FeePublicProver::verify_bytes(&bytes).expect("The loaded bytes do not verify");
+
+        let mut flipped = bytes.clone();
+        flipped[bytes.len() / 2] ^= 1;
+        assert!(matches!(FeePublicProver::verify_bytes(&flipped), Err(ParameterError::ChecksumMismatch(..))));
+        assert!(matches!(FeePublicProver::verify_bytes(&bytes[..bytes.len() - 1]), Err(ParameterError::SizeMismatch(..))));
+        assert!(FeePrivateProver::verify_bytes(&bytes).is_err());
+    }
+
+    #[cfg(feature = "filesystem")]
     #[ignore]
     #[test]
     fn test_load_bytes_mini() {

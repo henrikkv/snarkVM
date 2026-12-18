@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{
+    BlockMetadataKey,
     BlockStorage,
     ConfirmedTxType,
     TransactionStore,
@@ -35,8 +36,8 @@ use snarkvm_ledger_authority::Authority;
 use snarkvm_ledger_block::{Header, Ratifications, Rejected, Solutions};
 use snarkvm_ledger_puzzle::SolutionID;
 use snarkvm_synthesizer_program::FinalizeOperation;
+use snarkvm_utilities::StorageMode;
 
-use aleo_std_storage::StorageMode;
 use std::fs;
 use tracing::debug;
 
@@ -79,9 +80,13 @@ pub struct BlockDB<N: Network> {
         DataMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>,
     /// The rejected deployment or execution map.
     rejected_deployment_or_execution_map: DataMap<Field<N>, Rejected<N>>,
+    /// The block metadata map.
+    block_metadata_map: DataMap<BlockMetadataKey, Vec<u8>>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionDB<N>>,
 }
+
+impl<N: Network> crate::sealed::Sealed for BlockDB<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> BlockStorage<N> for BlockDB<N> {
@@ -102,6 +107,7 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type RejectedOrAbortedTransactionIDMap = DataMap<N::TransactionID, N::BlockHash>;
     type ConfirmedTransactionsMap = DataMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = DataMap<Field<N>, Rejected<N>>;
+    type BlockMetadataMap = DataMap<BlockMetadataKey, Vec<u8>>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -130,7 +136,8 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
             aborted_transaction_ids_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::AbortedTransactionIDs))?,
             rejected_or_aborted_transaction_id_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedOrAbortedTransactionID))?,
             confirmed_transactions_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::ConfirmedTransactions))?,
-            rejected_deployment_or_execution_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::RejectedDeploymentOrExecution))?,
+            rejected_deployment_or_execution_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedDeploymentOrExecution))?,
+            block_metadata_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::Metadata))?,
             transaction_store,
         })
     }
@@ -220,6 +227,47 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         &self.rejected_deployment_or_execution_map
     }
 
+    /// Compacts the certificate map.
+    fn compact_certificate_map(&self) -> Result<()> {
+        self.certificate_map.compact()
+    }
+
+    fn compacts_authority_map(&self) -> bool {
+        true
+    }
+
+    fn authority_compaction_slices(&self) -> Result<usize> {
+        self.authority_map.compaction_slice_count()
+    }
+
+    fn compact_authority_slice(&self, i: usize, slices: usize) -> Result<()> {
+        self.authority_map.compact_slice(i, slices)
+    }
+
+    /// Keeps only the certificate rows whose value `retain` accepts. See `DataMap::retain_all`.
+    fn retain_certificate_indexes(&self, retain: impl Fn(&(u32, u64)) -> bool + Sync) -> Result<(usize, usize)> {
+        self.certificate_map.retain_all(retain)
+    }
+
+    fn put_compaction_state(&self, key: BlockMetadataKey, value: Vec<u8>) -> Result<()> {
+        self.block_metadata_map.put_outside_batch(&key, &value)
+    }
+
+    fn background_error_count(&self) -> u64 {
+        // Any map can be used to retrieve the common RocksDB instance.
+        self.id_map().background_error_count()
+    }
+
+    fn background_error(&self) -> Option<String> {
+        // Any map can be used to retrieve the common RocksDB instance.
+        self.id_map().background_error()
+    }
+
+    /// Returns the block metadata map.
+    fn block_metadata_map(&self) -> &Self::BlockMetadataMap {
+        &self.block_metadata_map
+    }
+
     /// Returns the transaction store.
     fn transaction_store(&self) -> &TransactionStore<N, Self::TransactionStorage> {
         &self.transaction_store
@@ -230,6 +278,18 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     fn backup_database<P: AsRef<std::path::Path>>(&self, path: P) -> Result<(), String> {
         // Any map can be used to retrieve the common RocksDB instance.
         self.id_map().backup_database(path)
+    }
+
+    /// Catches up with the primary instance; only applicable to secondary instances.
+    fn catch_up_with_primary(&self) -> Result<()> {
+        // Any map can be used to retrieve the common RocksDB instance.
+        self.id_map().catch_up_with_primary()
+    }
+
+    /// Stamps the database with the version that authority pruning needs.
+    fn allow_authority_pruning(&self) -> Result<()> {
+        // Any map can be used to retrieve the common RocksDB instance.
+        self.id_map().raise_storage_version(internal::StorageVersion::V1)
     }
 
     /// Creates the block tree based on the contents of the storage.
@@ -248,7 +308,8 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         }
 
         let Some(path) = block_tree_cache_path::<N, _>(self) else {
-            bail!("Failed to determine the block tree cache path");
+            debug!("Creating the block tree from scratch");
+            return construct_from_scratch(self);
         };
 
         if let Ok(cached) = fs::read(&path) {

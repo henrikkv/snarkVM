@@ -34,6 +34,10 @@ use snarkvm_circuit_types::prelude::*;
 use console::LiteralType;
 
 /// The literal enum represents all supported circuit types in snarkVM.
+///
+/// Minor releases add variants to this enum, and snarkVM does not treat this as a breaking change.
+/// An exhaustive match must be updated for each new variant, so that each new variant is handled
+/// explicitly.
 #[derive(Clone)]
 pub enum Literal<A: Aleo> {
     /// The Aleo address type.
@@ -184,7 +188,7 @@ impl<A: Aleo> Eject for Literal<A> {
 impl<A: Aleo> Parser for Literal<A> {
     /// Parses a string into a literal.
     #[inline]
-    fn parse(string: &str) -> ParserResult<Self> {
+    fn parse(string: &str) -> ParserResult<'_, Self> {
         alt((
             map(Address::parse, |literal| Self::Address(literal)),
             map(Boolean::parse, |literal| Self::Boolean(literal)),

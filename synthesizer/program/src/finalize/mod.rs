@@ -75,6 +75,7 @@ impl<N: Network> FinalizeCore<N> {
     }
 
     /// Returns the finalize commands.
+    #[doc(hidden)]
     pub fn commands(&self) -> &[Command<N>] {
         &self.commands
     }
@@ -107,10 +108,10 @@ impl<N: Network> FinalizeCore<N> {
     /// Returns `true` if the finalize scope contains an identifier type in its inputs or commands.
     pub fn contains_identifier_type(&self) -> Result<bool> {
         for input_type in self.input_types() {
-            if let FinalizeType::Plaintext(plaintext_type) = input_type {
-                if plaintext_type.contains_identifier_type()? {
-                    return Ok(true);
-                }
+            if let FinalizeType::Plaintext(plaintext_type) = input_type
+                && plaintext_type.contains_identifier_type()?
+            {
+                return Ok(true);
             }
         }
         // Check commands for identifier types in cast destinations.
@@ -162,6 +163,7 @@ impl<N: Network> FinalizeCore<N> {
     /// # Errors
     /// This method will halt if the maximum number of commands has been reached.
     #[inline]
+    #[doc(hidden)]
     pub fn add_command(&mut self, command: Command<N>) -> Result<()> {
         // Ensure the maximum number of commands has not been exceeded.
         ensure!(self.commands.len() < N::MAX_COMMANDS, "Cannot add more than {} commands", N::MAX_COMMANDS);

@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-ledger-store"
-version = "4.11.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A data store for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -18,37 +18,12 @@ edition = "2024"
 
 [features]
 default = [ "indexmap/rayon" ]
-history = [ ]
-history-staking-rewards = [ ]
-slipstream-plugins = [ "dep:snarkvm-slipstream-plugin-manager" ]
-locktick = [ "dep:locktick", "snarkvm-ledger-puzzle/locktick" ]
+# Stores `Field::one()` as the state root at height 0; enabled through `snarkvm-ledger`'s `dev-network`.
+dev_genesis_state_root = [ ]
 metrics = [ "dep:snarkvm-metrics" ]
-rocks = [ "rocksdb", "smallvec" ]
-serial = [
-  "snarkvm-console/serial",
-  "snarkvm-ledger-block/serial",
-  "snarkvm-ledger-puzzle/serial",
-  "snarkvm-ledger-committee/serial",
-  "snarkvm-synthesizer-program/serial",
-  "snarkvm-synthesizer-snark/serial"
-]
-wasm = [
-  "snarkvm-console/wasm",
-  "snarkvm-ledger-authority/wasm",
-  "snarkvm-ledger-block/wasm",
-  "snarkvm-ledger-puzzle/wasm",
-  "snarkvm-ledger-committee/wasm",
-  "snarkvm-ledger-narwhal-batch-certificate/wasm",
-  "snarkvm-synthesizer-program/wasm",
-  "snarkvm-synthesizer-snark/wasm"
-]
-test = [ ]
+rocks = [ "dep:rocksdb", "dep:smallvec" ]
 
 [dependencies.snarkvm-metrics]
-workspace = true
-optional = true
-
-[dependencies.snarkvm-slipstream-plugin-manager]
 workspace = true
 optional = true
 
@@ -67,6 +42,9 @@ workspace = true
 [dependencies.snarkvm-ledger-narwhal-batch-certificate]
 workspace = true
 
+[dependencies.snarkvm-ledger-narwhal-batch-header]
+workspace = true
+
 [dependencies.snarkvm-ledger-puzzle]
 workspace = true
 
@@ -78,9 +56,7 @@ workspace = true
 
 [dependencies.snarkvm-utilities]
 workspace = true
-
-[dependencies.aleo-std-storage]
-workspace = true
+features = [ "storage" ]
 
 [dependencies.anyhow]
 workspace = true
@@ -92,19 +68,11 @@ workspace = true
 workspace = true
 features = [ "serde" ]
 
-[dependencies.locktick]
-workspace = true
-features = [ "parking_lot" ]
-optional = true
-
-[dependencies.parking_lot]
-workspace = true
-
 [dependencies.rayon]
 workspace = true
 
 [dependencies.rocksdb]
-version = "0.24"
+version = "0.25"
 default-features = false
 features = [ "lz4" ]
 optional = true
@@ -124,8 +92,9 @@ optional = true
 [dependencies.tracing]
 workspace = true
 
-[dev-dependencies.aleo-std]
+[dev-dependencies.snarkvm-ledger-authority]
 workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm-ledger-block]
 workspace = true
@@ -145,3 +114,7 @@ workspace = true
 
 [dev-dependencies.tracing]
 workspace = true
+
+[dev-dependencies.snarkvm-console]
+workspace = true
+features = [ "test-helpers" ]

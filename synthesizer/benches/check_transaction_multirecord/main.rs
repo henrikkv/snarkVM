@@ -21,9 +21,8 @@ Performs time measurements on the verification of the large one_to_many_records 
    cargo bench --bench check_transaction_multirecord -- --clean
  - Obtain time measurements with:
    cargo bench --bench check_transaction_multirecord
-   The --serial feature can be added to deactivate parallelism.
  - Flamegraph with:
-   cargo flamegraph --bench check_transaction_multirecord --features serial
+   cargo flamegraph --bench check_transaction_multirecord
 */
 
 use std::{env, path::Path, time::Instant};
@@ -38,11 +37,10 @@ use snarkvm_console::{
     types::Field,
 };
 use snarkvm_ledger_block::{Block, Header, Metadata, Transaction};
-use snarkvm_ledger_store::{ConsensusStore, helpers::memory::ConsensusMemory};
+use snarkvm_ledger_store::{ConsensusStore, StorageMode, helpers::memory::ConsensusMemory};
 use snarkvm_synthesizer::VM;
 use snarkvm_synthesizer_program::{FinalizeGlobalState, Program};
 
-use aleo_std::StorageMode;
 use snarkvm_utilities::{FromBytes, ToBytes};
 
 type CurrentNetwork = MainnetV0;
@@ -252,7 +250,7 @@ fn main() {
         println!("Deploying program one_to_many_records.aleo (generating block)");
         let deployment = vm.deploy(&private_key, &program, None, 0, None, rng).unwrap();
 
-        let deployment_block = sample_next_block(&vm, &private_key, &[deployment.clone()], rng).unwrap();
+        let deployment_block = sample_next_block(&vm, &private_key, std::slice::from_ref(&deployment), rng).unwrap();
         assert_eq!(deployment_block.transactions().num_accepted(), 1);
         vm.add_next_block(&deployment_block).unwrap();
 

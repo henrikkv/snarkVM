@@ -19,15 +19,17 @@ use crate::{
 };
 use console::network::prelude::*;
 use snarkvm_ledger_committee::Committee;
+use snarkvm_utilities::StorageMode;
 
-use aleo_std_storage::StorageMode;
 use anyhow::Result;
 use core::marker::PhantomData;
 
 const ROUND_KEY: u8 = 0;
 
 /// A trait for committee storage.
-pub trait CommitteeStorage<N: Network>: 'static + Clone + Send + Sync {
+///
+/// This trait is sealed. Only snarkVM implements it.
+pub trait CommitteeStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Send + Sync {
     /// The mapping of `()` to `current round`.
     type CurrentRoundMap: for<'a> Map<'a, u8, u64>;
     /// The mapping of `round` to `height`.
@@ -197,10 +199,10 @@ pub trait CommitteeStorage<N: Network>: 'static + Clone + Send + Sync {
         if is_latest_committee {
             while next_current_round > 0 {
                 // If the next current height is less than the current height, then we have found the next current round.
-                if let Some(next_current_height) = self.get_height_for_round(next_current_round)? {
-                    if next_current_height < current_height {
-                        break;
-                    }
+                if let Some(next_current_height) = self.get_height_for_round(next_current_round)?
+                    && next_current_height < current_height
+                {
+                    break;
                 }
                 // Otherwise, decrement the next current round.
                 next_current_round = next_current_round.saturating_sub(1);

@@ -22,15 +22,15 @@ pub use map::*;
 mod nested_map;
 pub use nested_map::*;
 
+mod schema;
+pub use schema::{STORAGE_VERSION, StorageVersion};
+
 #[cfg(test)]
 mod tests;
 
-use aleo_std_storage::StorageMode;
+use snarkvm_utilities::{StorageMode, locks::Mutex};
+
 use anyhow::{Result, bail, ensure};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     borrow::Borrow,
@@ -42,22 +42,125 @@ use std::{
     sync::{
         Arc,
         LazyLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 pub const PREFIX_LEN: usize = 4; // N::ID (u16) + DataID (u16)
 
+/// Returns the first key after every key that starts with `prefix`.
+fn prefix_end(prefix: [u8; PREFIX_LEN]) -> Result<[u8; PREFIX_LEN]> {
+    Ok(u32::from_be_bytes(prefix)
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Map prefix {prefix:?} has no successor"))?
+        .to_be_bytes())
+}
+
+/// The maximum number of table files RocksDB keeps open for a ledger. A secondary instance keeps all of them open.
+///
+/// RocksDB also keeps its log, manifest and compaction files open. So a process that opens the ledger needs an
+/// open-files limit well above this value, which its sockets and other files share.
+pub const MAX_OPEN_FILES: u16 = 8192;
+
 // A static map of database paths to their objects; it's needed in order to facilitate concurrent
 // tests involving persistent storage, but it only ever has a single member outside of them.
 // TODO: remove the static in favor of improved `open` methods.
-// note: this object can't utilize locktick for lock accounting, but it is only ever accessed
-//       when first creating the database(s), so this is acceptable; this will also no longer
-//       be an issue once the above TODO is complete.
-static DATABASES: LazyLock<parking_lot::Mutex<HashMap<PathBuf, RocksDB>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+static DATABASES: LazyLock<Mutex<HashMap<PathBuf, DatabaseEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub trait Database {
+/// A database in `DATABASES`.
+enum DatabaseEntry {
+    /// A database that stays open until the process exits.
+    Persistent(RocksDB),
+    /// A test database, held without keeping it open. The database closes, and its temporary
+    /// directory is deleted, when its last handle drops.
+    Test {
+        rocksdb: Weak<rocksdb::DB>,
+        network_id: u16,
+        /// Once no handle holds `atomic_batch`, the database is closed; see `RocksDB::rocksdb`.
+        atomic_batch: Weak<Mutex<rocksdb::WriteBatch>>,
+        atomic_depth: Arc<AtomicUsize>,
+        atomic_writes_paused: Arc<AtomicBool>,
+        #[cfg(feature = "metrics")]
+        options: Arc<rocksdb::Options>,
+    },
+}
+
+impl DatabaseEntry {
+    /// Returns the entry for the given newly opened database.
+    fn new(database: &RocksDB) -> Self {
+        match database.storage_mode {
+            StorageMode::Test(_) => Self::Test {
+                rocksdb: Arc::downgrade(&database.rocksdb),
+                network_id: database.network_id,
+                atomic_batch: Arc::downgrade(&database.atomic_batch),
+                atomic_depth: database.atomic_depth.clone(),
+                atomic_writes_paused: database.atomic_writes_paused.clone(),
+                #[cfg(feature = "metrics")]
+                options: database.options.clone(),
+            },
+            _ => Self::Persistent(database.clone()),
+        }
+    }
+
+    /// Returns `true` if this is a test database that has been closed.
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Test { atomic_batch, .. } if atomic_batch.strong_count() == 0)
+    }
+
+    /// Returns a new handle to the database, or `None` if it has been closed.
+    ///
+    /// If another thread is closing the database, this waits until it is closed.
+    fn handle(&self, storage: &StorageMode) -> Result<Option<RocksDB>> {
+        match self {
+            Self::Persistent(database) => Ok(Some(database.clone())),
+            Self::Test {
+                rocksdb,
+                network_id,
+                atomic_batch,
+                atomic_depth,
+                atomic_writes_paused,
+                #[cfg(feature = "metrics")]
+                options,
+            } => {
+                ensure!(
+                    matches!(storage, StorageMode::Test(_)),
+                    "Mismatching network ID or storage mode in the database"
+                );
+                loop {
+                    // A handle that holds `rocksdb` also holds `atomic_batch`, so upgrade `atomic_batch` first.
+                    if let Some(atomic_batch) = atomic_batch.upgrade()
+                        && let Some(rocksdb) = rocksdb.upgrade()
+                    {
+                        return Ok(Some(RocksDB {
+                            rocksdb,
+                            network_id: *network_id,
+                            storage_mode: storage.clone(),
+                            atomic_batch,
+                            atomic_depth: atomic_depth.clone(),
+                            atomic_writes_paused: atomic_writes_paused.clone(),
+                            default_readopts: Default::default(),
+                            #[cfg(feature = "metrics")]
+                            options: options.clone(),
+                        }));
+                    }
+                    if self.is_closed() {
+                        return Ok(None);
+                    }
+                    // Another thread is dropping the last handle. RocksDB's lock on the directory
+                    // prevents reopening the database until that handle has closed it, and a close
+                    // waits for RocksDB's background jobs, so poll without spinning.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+/// A trait for opening the database and its maps.
+///
+/// This trait is sealed. Only snarkVM implements it.
+pub trait Database: crate::sealed::Sealed {
     /// Opens the database.
     fn open<S: Into<StorageMode>>(network_id: u16, storage: S) -> Result<Self>
     where
@@ -87,6 +190,9 @@ pub trait Database {
 /// An instance of a RocksDB database.
 pub struct RocksDB {
     /// The RocksDB instance.
+    ///
+    /// It must stay declared before `atomic_batch`. Fields drop in declaration order, and
+    /// `DATABASES` treats a test database as closed once no handle holds `atomic_batch`.
     rocksdb: Arc<rocksdb::DB>,
     /// The network ID.
     network_id: u16,
@@ -102,6 +208,9 @@ pub struct RocksDB {
     pub(super) atomic_writes_paused: Arc<AtomicBool>,
     /// This is an optimization that avoids some allocations when querying the database.
     pub(super) default_readopts: rocksdb::ReadOptions,
+    /// Options that own the statistics object opened with the database.
+    #[cfg(feature = "metrics")]
+    options: Arc<rocksdb::Options>,
 }
 
 impl Clone for RocksDB {
@@ -114,6 +223,8 @@ impl Clone for RocksDB {
             atomic_depth: self.atomic_depth.clone(),
             atomic_writes_paused: self.atomic_writes_paused.clone(),
             default_readopts: Default::default(),
+            #[cfg(feature = "metrics")]
+            options: Arc::clone(&self.options),
         }
     }
 }
@@ -126,6 +237,78 @@ impl Deref for RocksDB {
     }
 }
 
+impl RocksDB {
+    /// Deletes program mapping history, its recording metadata, and legacy mapping history.
+    pub fn delete_mapping_history(&self) -> Result<()> {
+        for map in [ProgramMap::ProgramHistory, ProgramMap::MappingHistory, ProgramMap::KeyHistory] {
+            let prefix = schema::map_prefix(self.network_id, MapID::Program(map));
+            let end = u32::from_be_bytes(prefix)
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Map prefix {prefix:?} has no successor"))?
+                .to_be_bytes();
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.delete_range(&prefix, &end);
+            self.rocksdb.write(batch)?;
+            self.rocksdb.compact_range(Some(&prefix), Some(&end));
+        }
+        self.rocksdb.delete(schema::metadata_key(self.network_id, schema::MetadataKey::ProgramHistory))?;
+        self.delete_legacy_mapping_history()
+    }
+
+    /// Deletes the mapping-history prefixes written by the compile-time `history` features.
+    ///
+    /// The rest of the ledger is left in place.
+    pub fn delete_legacy_mapping_history(&self) -> Result<()> {
+        for map in [ProgramMap::MappingUpdate, ProgramMap::MappingUpdateHeights, ProgramMap::StakingRewards] {
+            let prefix = schema::map_prefix(self.network_id, MapID::Program(map));
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.delete_range(&prefix, &prefix_end(prefix)?);
+            self.rocksdb.write(batch)?;
+            // `delete_range` hides the keys. Compaction drops the files that held them.
+            self.compact_prefix(prefix)?;
+        }
+        Ok(())
+    }
+
+    /// Compacts the keys of one map now, rather than on RocksDB's own schedule, so the files that
+    /// hold its deleted entries are rewritten without them.
+    pub(crate) fn compact_prefix(&self, prefix: [u8; PREFIX_LEN]) -> Result<()> {
+        self.rocksdb.compact_range(Some(&prefix), Some(&prefix_end(prefix)?));
+        Ok(())
+    }
+
+    /// Compacts the keys in `lower..=end` now, rewriting bottom-level files too, which a plain
+    /// `compact_range` skips, so point deletes among live rows are reclaimed. RocksDB reports
+    /// compaction errors only in its LOG.
+    pub(crate) fn compact_key_range(&self, lower: &[u8], end: &[u8]) {
+        let mut options = rocksdb::CompactOptions::default();
+        options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
+        options.set_exclusive_manual_compaction(false);
+        self.rocksdb.compact_range_opt(Some(lower), Some(end), &options);
+    }
+
+    /// Returns the number of background flushes and compactions that have failed since the database
+    /// opened. The count never falls, so only a rise during a job says that the job failed. A failed
+    /// flush can stop the database without raising it.
+    pub(crate) fn background_error_count(&self) -> u64 {
+        self.rocksdb.property_int_value(rocksdb::properties::BACKGROUND_ERRORS).ok().flatten().unwrap_or(0)
+    }
+
+    /// Returns the error RocksDB's background work is stopped on, if one is set now.
+    pub(crate) fn background_error(&self) -> Option<String> {
+        let mut options = rocksdb::WaitForCompactOptions::default();
+        // Without a timeout the call waits for every running job. With one, it returns a stored error
+        // at once, and times out while jobs run without one.
+        options.set_timeout(1);
+        match self.rocksdb.wait_for_compact(&options) {
+            Err(error) if error.kind() != rocksdb::ErrorKind::TimedOut => Some(error.to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl crate::sealed::Sealed for RocksDB {}
+
 impl Database for RocksDB {
     /// Opens the database.
     ///
@@ -136,28 +319,66 @@ impl Database for RocksDB {
     fn open<S: Into<StorageMode>>(network_id: u16, storage: S) -> Result<Self> {
         let storage = storage.into();
 
-        // Retrieve the database.
-        let db_path = aleo_std_storage::aleo_ledger_dir(network_id, &storage);
+        // Obtain the path to the primary instance.
+        let primary_path = snarkvm_utilities::aleo_ledger_dir(network_id, &storage);
+        // Obtain the path to the secondary instance, if applicable.
+        let secondary_path = snarkvm_utilities::aleo_secondary_ledger_dir(network_id, &storage);
+        // A secondary instance is registered under its own path.
+        let db_path = secondary_path.as_ref().unwrap_or(&primary_path);
+
         let mut databases = DATABASES.lock();
-        let database = if let Some(db) = databases.get(&db_path) {
-            db.clone()
+        databases.retain(|_, entry| !entry.is_closed());
+        let existing = match databases.get(db_path) {
+            Some(entry) => entry.handle(&storage)?,
+            None => None,
+        };
+        let database = if let Some(db) = existing {
+            db
         } else {
             // Customize database options.
             let mut options = rocksdb::Options::default();
             options.set_compression_type(rocksdb::DBCompressionType::Lz4);
+            // A test process can exit with a database still open, e.g. one held by a static, while
+            // RocksDB's timer thread is dumping stats, which reads C++ statics that exit has already
+            // destroyed. The first dump runs as the database opens, and a test process can exit soon
+            // after that.
+            if matches!(storage, StorageMode::Test(_)) {
+                options.set_stats_dump_period_sec(0);
+                // A test database that is never closed, e.g. one held by a static, keeps its directory,
+                // so RocksDB does not reserve disk space ahead of writes for it. By default, RocksDB
+                // reserves 1.1 times the write buffer size for the write-ahead log, and 4 MiB for the manifest.
+                // `get_options_from_string` returns a copy of `options` with the given key changed.
+                // The copy does not keep alive the objects that `options` holds for the database,
+                // such as caches and environments, so it must run before any of them is set.
+                options = options.get_options_from_string("allow_fallocate=false")?;
+            }
 
             // Register the prefix length.
             let prefix_extractor = rocksdb::SliceTransform::create_fixed_prefix(PREFIX_LEN);
             options.set_prefix_extractor(prefix_extractor);
 
-            let rocksdb = {
+            let rocksdb = if let Some(secondary_path) = &secondary_path {
+                // Keep all the files open, so that the ones removed by the primary's compactions
+                // remain readable until the next catch-up with the primary.
+                options.set_max_open_files(-1);
+
+                Arc::new(rocksdb::DB::open_as_secondary(&options, &primary_path, secondary_path)?)
+            } else {
                 options.increase_parallelism(2);
                 options.set_max_background_jobs(4);
                 options.create_if_missing(true);
-                options.set_max_open_files(8192);
+                options.set_max_open_files(i32::from(MAX_OPEN_FILES));
+                // Ticker statistics, without histograms or timers.
+                #[cfg(feature = "metrics")]
+                {
+                    options.enable_statistics();
+                    options.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
+                }
 
-                Arc::new(rocksdb::DB::open(&options, &db_path)?)
+                Arc::new(rocksdb::DB::open(&options, &primary_path)?)
             };
+            // A primary completes pending migrations before any map is opened; a secondary refuses them.
+            schema::migrate_storage(&rocksdb, network_id, secondary_path.is_some())?;
 
             let db = RocksDB {
                 rocksdb,
@@ -167,9 +388,11 @@ impl Database for RocksDB {
                 atomic_depth: Default::default(),
                 atomic_writes_paused: Default::default(),
                 default_readopts: Default::default(),
+                #[cfg(feature = "metrics")]
+                options: Arc::new(options),
             };
 
-            databases.insert(db_path.clone(), db.clone());
+            databases.insert(db_path.clone(), DatabaseEntry::new(&db));
 
             db
         };
@@ -177,7 +400,7 @@ impl Database for RocksDB {
         // Ensure that multiple database instances are possible only when using the test storage
         // mode, and that in such scenarios, all of the instances are only using the test mode.
         if matches!(storage, StorageMode::Test(_)) {
-            ensure!(databases.values().all(|db| matches!(&db.storage_mode, StorageMode::Test(_))));
+            ensure!(databases.values().all(|entry| matches!(entry, DatabaseEntry::Test { .. })));
         } else {
             ensure!(databases.len() == 1, "There can only be one active rocksDB database when not in test mode.");
         }
@@ -212,6 +435,7 @@ impl Database for RocksDB {
             database,
             context,
             batch_in_progress: Default::default(),
+            atomic_owner: Default::default(),
             atomic_batch: Default::default(),
             checkpoints: Default::default(),
         })))
@@ -241,6 +465,7 @@ impl Database for RocksDB {
             database,
             context,
             batch_in_progress: Default::default(),
+            atomic_owner: Default::default(),
             atomic_batch: Default::default(),
             checkpoints: Default::default(),
         })
@@ -283,12 +508,11 @@ impl RocksDB {
         // storage operation that has accumulated from the moment the
         // writes have been paused becomes executed as a single atomic batch.
         let batch = mem::take(&mut *self.atomic_batch.lock());
+        // Unset the flag indicating that the pause is in effect, even if the write below fails.
+        self.atomic_writes_paused.store(false, Ordering::SeqCst);
         if !DISCARD_BATCH {
             self.rocksdb.write(batch)?;
         }
-
-        // Unset the flag indicating that the pause is in effect.
-        self.atomic_writes_paused.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -339,10 +563,25 @@ impl RocksDB {
             snarkvm_metrics::gauge(names::LIVE_SST_FILES_SIZE, v as f64);
         }
 
+        // Cumulative compaction and flush I/O. These reset when the process restarts.
+        snarkvm_metrics::counter(
+            names::COMPACT_READ_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::CompactReadBytes),
+        );
+        snarkvm_metrics::counter(
+            names::COMPACT_WRITE_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::CompactWriteBytes),
+        );
+        snarkvm_metrics::counter(
+            names::FLUSH_WRITE_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::FlushWriteBytes),
+        );
+
+        // `rocksdb.estimate-num-keys` is not published.
+        // It includes overwritten copies, subtracts each deletion twice, and after a restart it is
+        // extrapolated from about 20 sampled files.
+
         // General state
-        if let Some(v) = prop(db, "rocksdb.estimate-num-keys") {
-            snarkvm_metrics::gauge(names::ESTIMATE_NUM_KEYS, v as f64);
-        }
         if let Some(v) = prop(db, "rocksdb.num-snapshots") {
             snarkvm_metrics::gauge(names::NUM_SNAPSHOTS, v as f64);
         }

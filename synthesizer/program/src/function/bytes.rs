@@ -37,7 +37,9 @@ impl<N: Network> FromBytes for FunctionCore<N> {
         if num_instructions > u32::try_from(N::MAX_INSTRUCTIONS).map_err(error)? {
             return Err(error(format!("Failed to deserialize a function: too many instructions ({num_instructions})")));
         }
-        let mut instructions = Vec::with_capacity(num_instructions as usize);
+        // Cap the reservation: the count is attacker-supplied, and the elements behind
+        // it may not exist.
+        let mut instructions = Vec::with_capacity((num_instructions as usize).min(1024));
         for _ in 0..num_instructions {
             instructions.push(Instruction::read_le(&mut reader)?);
         }
@@ -65,7 +67,9 @@ impl<N: Network> FromBytes for FunctionCore<N> {
         inputs.into_iter().try_for_each(|input| function.add_input(input)).map_err(error)?;
         instructions.into_iter().try_for_each(|instruction| function.add_instruction(instruction)).map_err(error)?;
         outputs.into_iter().try_for_each(|output| function.add_output(output)).map_err(error)?;
-        finalize.map(|finalize| function.add_finalize(finalize));
+        if let Some(finalize) = finalize {
+            function.add_finalize(finalize).map_err(error)?;
+        }
 
         Ok(function)
     }
@@ -161,6 +165,68 @@ function main:
         let candidate = Function::<CurrentNetwork>::from_bytes_le(&expected_bytes)?;
         assert_eq!(expected.to_string(), candidate.to_string());
         assert_eq!(expected_bytes, candidate.to_bytes_le()?);
+        Ok(())
+    }
+
+    /// A function declaring the maximum instruction count, with none of them
+    /// present, must be rejected rather than reserved for.
+    ///
+    /// This is the shape a fuzzer found: eight bytes naming a function, no
+    /// inputs, and a declared instruction count of `u16::MAX`. The count is
+    /// within bounds, so the reader accepts it and then runs out of input on the
+    /// first instruction -- which is exactly why the reservation cannot be taken
+    /// on the count alone.
+    #[test]
+    fn test_declared_instruction_count_without_the_instructions_is_rejected() {
+        let mut bytes = Vec::new();
+        // The function name, as an identifier: one length byte, then the bytes.
+        1u8.write_le(&mut bytes).unwrap();
+        b'f'.write_le(&mut bytes).unwrap();
+        // No inputs.
+        0u16.write_le(&mut bytes).unwrap();
+        // The largest instruction count the reader will accept, and nothing after it.
+        u32::try_from(CurrentNetwork::MAX_INSTRUCTIONS).unwrap().write_le(&mut bytes).unwrap();
+
+        assert_eq!(bytes.len(), 8, "the whole input is eight bytes");
+        assert!(
+            Function::<CurrentNetwork>::read_le(&bytes[..]).is_err(),
+            "a function declaring {} instructions and carrying none must be rejected",
+            CurrentNetwork::MAX_INSTRUCTIONS
+        );
+    }
+
+    /// A finalize scope whose name differs from its function's must be rejected, as the
+    /// text parser rejects it, rather than dropped.
+    ///
+    /// Dropping it gave one function many encodings: its own, and its own followed by
+    /// any finalize scope with a different name.
+    #[test]
+    fn test_finalize_with_another_name_is_rejected() -> Result<()> {
+        let function = Function::<CurrentNetwork>::from_str(
+            r"
+function foo:
+    input r0 as u64.public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
+
+finalize foo:
+    input r0 as u64.public;
+    add r0 r0 into r1;",
+        )?;
+        let bytes = function.to_bytes_le()?;
+        assert_eq!(Function::<CurrentNetwork>::from_bytes_le(&bytes)?, function);
+
+        // The function name comes first, `03 'foo'`. The finalize scope's name is the
+        // only other `03 'foo'`, as the `async` and the output type are not identifiers
+        // of length three followed by these bytes.
+        let finalize_name = bytes.windows(4).rposition(|window| window == [3, b'f', b'o', b'o']).unwrap();
+        assert_ne!(finalize_name, 0, "the finalize scope's name follows the function's");
+        let mut renamed = bytes.clone();
+        renamed[finalize_name + 1..finalize_name + 4].copy_from_slice(b"bar");
+        assert!(
+            Function::<CurrentNetwork>::from_bytes_le(&renamed).is_err(),
+            "a finalize scope named 'bar' in function 'foo' must be rejected"
+        );
         Ok(())
     }
 }

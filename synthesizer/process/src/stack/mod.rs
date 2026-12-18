@@ -86,13 +86,9 @@ use snarkvm_synthesizer_program::{
     StackTrait,
 };
 use snarkvm_synthesizer_snark::{Certificate, ProvingKey, UniversalSRS, VerifyingKey};
+use snarkvm_utilities::{locks::RwLock, timing_event, timing_span};
 
-use aleo_std::prelude::{finish, lap, timer};
 use indexmap::IndexMap;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use rand::{CryptoRng, RngExt as Rng, SeedableRng, rngs::StdRng};
 use std::{
     cell::OnceCell,
@@ -100,7 +96,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 pub type Assignments<N> = Arc<RwLock<Vec<(circuit::Assignment<<N as Environment>::Field>, CallMetrics<N>)>>>;
@@ -121,6 +116,21 @@ pub type MintedRecordTracker<N> = HashMap<Field<N>, (usize, u64)>;
 /// receiving the value and the input index `j`.
 pub type InputRecordLikeTracker<N> = HashMap<Field<N>, Vec<(usize, usize)>>;
 
+/// The synthesis settings of a `CallStack::CheckDeployment`.
+/// The default sets no limits, and the limits do not hold after a `call`.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct CheckDeploymentSettings {
+    /// The constraint limit of the function circuit.
+    pub constraint_limit: Option<u64>,
+    /// The variable limit of the function circuit.
+    pub variable_limit: Option<u64>,
+    /// The limits on the non-zero entries of A, B and C of the function circuit.
+    pub non_zero_limit: Option<(u64, u64, u64)>,
+    /// Whether the limits also hold after a `call`.
+    pub limits_hold_after_calls: bool,
+}
+
 /// The `CallStack` is used to track the current state of the program execution.
 #[derive(Clone, Debug)]
 pub enum CallStack<N: Network> {
@@ -140,7 +150,7 @@ pub enum CallStack<N: Network> {
     /// Synthesize a function circuit before a `Deploy` transaction.
     Synthesize(Vec<Request<N>>, PrivateKey<N>, Authorization<N>),
     /// Validate a `Deploy` transaction's function circuit.
-    CheckDeployment(Vec<Request<N>>, PrivateKey<N>, Assignments<N>, Option<u64>, Option<u64>, Option<(u64, u64, u64)>),
+    CheckDeployment(Vec<Request<N>>, PrivateKey<N>, Assignments<N>, CheckDeploymentSettings),
     /// Evaluate a function.
     Evaluate(Authorization<N>),
     /// Execute a function and produce a proof.
@@ -182,6 +192,18 @@ impl<N: Network> CallStack<N> {
 }
 
 impl<N: Network> CallStack<N> {
+    /// In `CheckDeployment` mode, sets the synthesis limits of the current circuit. After a `call`, sets them only if
+    /// the limits hold after calls.
+    pub(crate) fn set_synthesis_limits<A: circuit::Aleo<Network = N>>(&self, after_call: bool) {
+        if let CallStack::CheckDeployment(.., settings) = self
+            && (!after_call || settings.limits_hold_after_calls)
+        {
+            A::set_constraint_limit(settings.constraint_limit);
+            A::set_variable_limit(settings.variable_limit);
+            A::set_non_zero_limit(settings.non_zero_limit);
+        }
+    }
+
     /// Returns a new and independent replica of the call stack.
     pub fn replicate(&self) -> Self {
         match self {
@@ -205,20 +227,11 @@ impl<N: Network> CallStack<N> {
             CallStack::Synthesize(requests, private_key, authorization) => {
                 CallStack::Synthesize(requests.clone(), *private_key, authorization.replicate())
             }
-            CallStack::CheckDeployment(
-                requests,
-                private_key,
-                assignments,
-                constraint_limit,
-                variable_limit,
-                non_zero_limit,
-            ) => CallStack::CheckDeployment(
+            CallStack::CheckDeployment(requests, private_key, assignments, settings) => CallStack::CheckDeployment(
                 requests.clone(),
                 *private_key,
                 Arc::new(RwLock::new(assignments.read().clone())),
-                *constraint_limit,
-                *variable_limit,
-                *non_zero_limit,
+                settings.clone(),
             ),
             CallStack::Evaluate(authorization) => CallStack::Evaluate(authorization.replicate()),
             CallStack::Execute(authorization, trace, translations) => CallStack::Execute(
@@ -345,8 +358,11 @@ impl<N: Network> Stack<N> {
 
         // If the program exists in the process, check that the new program is valid.
         if let Ok(existing_stack) = process.get_stack(program_id) {
-            // Ensure the program is not `credits.aleo`.
-            ensure!(program_id != &ProgramID::from_str("credits.aleo")?, "Cannot re-initialize the 'credits.aleo'.");
+            // Ensure the program is not built in (`credits.aleo` or the freeze program).
+            ensure!(
+                !crate::aleo_protocol_controls::is_built_in_program(program_id),
+                "Cannot re-initialize the built-in program '{program_id}'."
+            );
             // Get the existing program.
             let existing_program = existing_stack.program();
             // If the existing program does not have a constructor, check that the new program matches the existing program.
@@ -439,9 +455,8 @@ impl<N: Network> Stack<N> {
             }
         }
 
-        // Type-check every view function and cache the result. The cached types are read by
-        // both the external view path (`evaluate_view_at_height`) and the in-block call path
-        // when finalize calls a view, so we avoid recomputing them on every invocation.
+        // Type-check every view function and cache the result. Finalize reads the cached types
+        // when it calls a view, so the types are not recomputed on every invocation.
         for view in self.program.views().values() {
             let name = view.name();
             ensure!(!view_types.contains_key(name), "View '{name}' already exists");
@@ -466,7 +481,7 @@ impl<N: Network> Stack<N> {
 
     /// Returns the constructor types for the program.
     #[inline]
-    pub fn get_constructor_types(&self) -> Result<FinalizeTypes<N>> {
+    pub(crate) fn get_constructor_types(&self) -> Result<FinalizeTypes<N>> {
         // Retrieve the constructor types.
         match self.constructor_types.read().as_ref() {
             Some(constructor_types) => Ok(constructor_types.clone()),
@@ -475,6 +490,9 @@ impl<N: Network> Stack<N> {
     }
 
     /// Returns the register types for the given closure or function name.
+    ///
+    /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
+    #[doc(hidden)]
     #[inline]
     pub fn get_register_types(&self, name: &Identifier<N>) -> Result<RegisterTypes<N>> {
         // Retrieve the register types.
@@ -485,6 +503,9 @@ impl<N: Network> Stack<N> {
     }
 
     /// Returns the register types for the given finalize name.
+    ///
+    /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
+    #[doc(hidden)]
     #[inline]
     pub fn get_finalize_types(&self, name: &Identifier<N>) -> Result<FinalizeTypes<N>> {
         // Retrieve the finalize types.
@@ -496,25 +517,32 @@ impl<N: Network> Stack<N> {
 
     /// Returns the register types for the given view function name.
     #[inline]
-    pub fn get_view_types(&self, name: &Identifier<N>) -> Result<FinalizeTypes<N>> {
+    pub(crate) fn get_view_types(&self, name: &Identifier<N>) -> Result<FinalizeTypes<N>> {
         match self.view_types.read().get(name) {
             Some(view_types) => Ok(view_types.clone()),
             None => bail!("View types for '{name}' do not exist"),
         }
     }
 
-    /// Inserts the proving key if the program ID is 'credits.aleo'.
-    fn try_insert_credits_function_proving_key(&self, function_name: &Identifier<N>) -> Result<()> {
-        // If the program is 'credits.aleo' and it does not exist yet, load the proving key directly.
-        if self.program_id() == &ProgramID::from_str("credits.aleo")?
-            && !self.proving_keys.read().contains_key(function_name)
-        {
-            // Load the 'credits.aleo' function proving key.
-            let proving_key = N::get_credits_proving_key(function_name.to_string())?;
-            // Insert the 'credits.aleo' function proving key.
-            self.insert_proving_key(function_name, ProvingKey::new(proving_key.clone()))?;
+    /// Returns the proving keys this stack holds, by function or record name, without loading any.
+    #[inline]
+    pub fn proving_keys(&self) -> Vec<(Identifier<N>, ProvingKey<N>)> {
+        self.proving_keys.read().iter().map(|(name, key)| (*name, key.clone())).collect()
+    }
+
+    /// Loads a built-in function's proving key from network parameters if it is not already held.
+    fn try_insert_built_in_function_proving_key(&self, function_name: &Identifier<N>) -> Result<()> {
+        if self.proving_keys.read().contains_key(function_name) {
+            return Ok(());
         }
-        Ok(())
+        let key = if self.program_id() == &ProgramID::credits() {
+            N::get_credits_proving_key(function_name.to_string())?
+        } else if self.program_id() == &crate::aleo_protocol_controls::protocol_controls_program_id::<N>() {
+            N::get_protocol_controls_proving_key(function_name.to_string())?
+        } else {
+            return Ok(());
+        };
+        self.insert_proving_key(function_name, ProvingKey::new(key.clone()))
     }
 }
 

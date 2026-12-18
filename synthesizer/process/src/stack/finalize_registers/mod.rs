@@ -54,6 +54,9 @@ impl<N: Network> FinalizeRegisters<N> {
     /// associated with this scope" (the view path) without needing a sentinel default value.
     /// On the finalize / constructor paths, both are always `Some(...)` and the absence of a
     /// transition ID at any read site (e.g. `rand.chacha`) is treated as a runtime error.
+    ///
+    /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
+    #[doc(hidden)]
     #[inline]
     pub fn new(
         state: FinalizeGlobalState,
@@ -62,17 +65,21 @@ impl<N: Network> FinalizeRegisters<N> {
         finalize_types: FinalizeTypes<N>,
         nonce: Option<u64>,
     ) -> Self {
+        // Bound the initial allocation for scopes with large, conditionally executed bodies.
+        let capacity = finalize_types.num_registers().min(256);
         Self {
             state,
             transition_id,
             finalize_types,
             function_name,
-            registers: IndexMap::new(),
+            registers: IndexMap::with_capacity(capacity),
             nonce,
             last_register: None,
         }
     }
 }
+
+impl<N: Network> snarkvm_synthesizer_program::sealed_execution::Sealed for FinalizeRegisters<N> {}
 
 impl<N: Network> FinalizeRegistersState<N> for FinalizeRegisters<N> {
     /// Returns the global state for the finalize scope.

@@ -45,7 +45,12 @@ use crate::{
 };
 use snarkvm_curves::PairingEngine;
 use snarkvm_fields::{One, PrimeField, ToConstraintField, Zero};
-use snarkvm_utilities::{ToBytes, dev_eprintln, dev_println, to_bytes_le};
+use snarkvm_utilities::{
+    ToBytes,
+    timing_span,
+    to_bytes_le,
+    tracing::{debug, trace},
+};
 
 use anyhow::{Result, anyhow, bail, ensure};
 use core::marker::PhantomData;
@@ -73,7 +78,7 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
         universal_srs: &UniversalSRS<E>,
         circuits: &[&C],
     ) -> Result<Vec<(CircuitProvingKey<E, SM>, CircuitVerifyingKey<E>)>> {
-        let index_time = start_timer!(|| "Varuna::CircuitSetup");
+        let _index_time = timing_span!("Varuna::CircuitSetup").entered();
 
         let universal_prover = &universal_srs.to_universal_prover()?;
 
@@ -81,10 +86,7 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
         for circuit in circuits {
             let mut indexed_circuit = AHPForR1CS::<_, SM>::index(*circuit)?;
             // TODO: Add check that c is in the correct mode.
-            // Ensure the universal SRS supports the circuit size.
-            universal_srs.download_powers_for(0..indexed_circuit.max_degree()?).map_err(|e| {
-                anyhow!("Failed to download powers for degree {}: {e}", indexed_circuit.max_degree().unwrap())
-            })?;
+            let max_degree = indexed_circuit.max_degree()?;
             let coefficient_support = AHPForR1CS::<E::Fr, SM>::get_degree_bounds(&indexed_circuit.index_info)?;
 
             // Varuna only needs degree 2 random polynomials.
@@ -92,7 +94,7 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
             let supported_lagrange_sizes = [].into_iter(); // TODO: consider removing lagrange_bases_at_beta_g from CommitterKey
             let (committer_key, _) = SonicKZG10::<E, FS>::trim(
                 universal_srs,
-                indexed_circuit.max_degree()?,
+                max_degree,
                 supported_lagrange_sizes,
                 supported_hiding_bound,
                 Some(coefficient_support.as_slice()),
@@ -100,18 +102,20 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
 
             let ck = CommitterUnionKey::union(std::iter::once(&committer_key));
 
-            let commit_time = start_timer!(|| format!("Commit to index polynomials for {}", indexed_circuit.id));
-            let setup_rng = None::<&mut dyn Rng>; // We do not randomize the commitments
+            let mut circuit_commitments = {
+                let _commit_time = timing_span!("Commit to index polynomials", circuit = %indexed_circuit.id).entered();
+                let setup_rng = None::<&mut dyn Rng>; // We do not randomize the commitments
 
-            let (mut circuit_commitments, commitment_randomnesses): (_, _) = SonicKZG10::<E, FS>::commit(
-                universal_prover,
-                &ck,
-                indexed_circuit.interpolate_matrix_evals()?.map(Into::into),
-                setup_rng,
-            )?;
-            let empty_randomness = Randomness::<E>::empty();
-            ensure!(commitment_randomnesses.iter().all(|r| r == &empty_randomness));
-            end_timer!(commit_time);
+                let (circuit_commitments, commitment_randomnesses): (_, _) = SonicKZG10::<E, FS>::commit(
+                    universal_prover,
+                    &ck,
+                    indexed_circuit.interpolate_matrix_evals()?.map(Into::into),
+                    setup_rng,
+                )?;
+                let empty_randomness = Randomness::<E>::empty();
+                ensure!(commitment_randomnesses.iter().all(|r| r == &empty_randomness));
+                circuit_commitments
+            };
 
             circuit_commitments.sort_by(|c1, c2| c1.label().cmp(c2.label()));
             let circuit_commitments = circuit_commitments.into_iter().map(|c| *c.commitment()).collect();
@@ -129,7 +133,6 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
             circuit_keys.push((circuit_proving_key, circuit_verifying_key));
         }
 
-        end_timer!(index_time);
         Ok(circuit_keys)
     }
 
@@ -184,16 +187,16 @@ impl<E: PairingEngine, FS: AlgebraicSponge<E::Fq, 2>, SM: SNARKMode> VarunaSNARK
     }
 
     fn absorb(commitments: &[Commitment<E>], sponge: &mut FS) {
-        let sponge_time = start_timer!(|| "Absorbing commitments");
+        let sponge_time = timing_span!("Absorbing commitments").entered();
         sponge.absorb_native_field_elements(commitments);
-        end_timer!(sponge_time);
+        drop(sponge_time);
     }
 
     fn absorb_with_sums(commitments: &[Commitment<E>], sums: &[prover::MatrixSums<E::Fr>], sponge: &mut FS) {
-        let sponge_time = start_timer!(|| "Absorbing commitments and message");
+        let sponge_time = timing_span!("Absorbing commitments and message").entered();
         Self::absorb(commitments, sponge);
         Self::absorb_sums(sums, sponge);
-        end_timer!(sponge_time);
+        drop(sponge_time);
     }
 
     fn absorb_sums(sums: &[prover::MatrixSums<E::Fr>], sponge: &mut FS) {
@@ -224,9 +227,9 @@ where
     type VerifyingKey = CircuitVerifyingKey<E>;
 
     fn universal_setup(max_degree: usize) -> Result<Self::UniversalSRS> {
-        let setup_time = start_timer!(|| { format!("Varuna::UniversalSetup with max_degree {max_degree}",) });
+        let setup_time = timing_span!("Varuna::UniversalSetup", max_degree).entered();
         let srs = SonicKZG10::<E, FS>::load_srs(max_degree).map_err(Into::into);
-        end_timer!(setup_time);
+        drop(setup_time);
         srs
     }
 
@@ -359,7 +362,7 @@ where
         keys_to_constraints: &BTreeMap<&CircuitProvingKey<E, SM>, &[C]>,
         zk_rng: &mut R,
     ) -> Result<Self::Proof> {
-        let prover_time = start_timer!(|| "Varuna::Prover");
+        let _prover_time = timing_span!("Varuna::Prover").entered();
         if keys_to_constraints.is_empty() {
             bail!(SNARKError::EmptyBatch);
         }
@@ -380,37 +383,6 @@ where
         let num_unique_circuits = keys_to_constraints.len();
         let mut circuit_ids = Vec::with_capacity(num_unique_circuits);
 
-        #[cfg(feature = "snark-print")]
-        {
-            // Display the batch sizes and (padded) public inputs
-            let batch_sizes = keys_to_constraints
-                .keys()
-                .map(|pk| {
-                    prover_state
-                        .batch_size(&pk.circuit)
-                        .ok_or(anyhow!("[Varuna::prove_batch] Batch not found for circuit {:?}", pk.circuit.id))
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            println!("[Varuna::prove_batch] Batch sizes: {batch_sizes:?}\n");
-
-            for (i, (key, batch_size)) in keys_to_constraints.keys().zip(batch_sizes.iter()).enumerate() {
-                println!("  - Circuit {i}: {} ({batch_size} instance(s))\n", key.circuit_verifying_key.id);
-                // Safe: `prover_state` was initialized from the same circuits as
-                // `keys_to_constraints`, so `key.circuit` is always present.
-                for (j, public_input) in prover_state.public_inputs(&key.circuit).unwrap().iter().enumerate() {
-                    println!("    - Instance {j}");
-                    // We prepend the initial constant 1 to facilitate collation with displayed
-                    // verifier inputs
-                    println!("      - 0: {}", E::Fr::one());
-                    for (k, value) in public_input.iter().enumerate() {
-                        println!("      - {}: {value}", k + 1);
-                    }
-                    println!();
-                }
-            }
-        }
-
         for pk in keys_to_constraints.keys() {
             let batch_size = prover_state.batch_size(&pk.circuit).ok_or(anyhow!("Batch size not found."))?;
             let public_input = prover_state.public_inputs(&pk.circuit).ok_or(anyhow!("Public input not found."))?;
@@ -422,18 +394,22 @@ where
             batch_sizes.insert(circuit_id, batch_size);
             circuit_infos.insert(circuit_id, &pk.circuit_verifying_key.circuit_info);
             inputs_and_batch_sizes.insert(circuit_id, (batch_size, padded_public_input));
+            trace!(
+                "[Varuna::prove_batch] Circuit {circuit_id}: {batch_size} instance(s), public inputs: {public_input:?}"
+            );
             public_inputs.insert(circuit_id, public_input);
             total_instances = total_instances.saturating_add(batch_size);
 
             circuit_ids.push(circuit_id);
         }
         ensure!(prover_state.total_instances == total_instances);
+        trace!("[Varuna::prove_batch] Batch sizes: {:?}", batch_sizes.values().collect_vec());
 
         let committer_key = CommitterUnionKey::union(keys_to_constraints.keys().map(|pk| pk.committer_key.deref()));
 
         let circuit_commitments =
             keys_to_constraints.keys().map(|pk| pk.circuit_verifying_key.circuit_commitments.as_slice());
-        dev_println!("inputs_and_batch_sizes: {inputs_and_batch_sizes:?}");
+        trace!("inputs_and_batch_sizes: {inputs_and_batch_sizes:?}");
         let mut sponge =
             Self::init_sponge(fs_parameters, &inputs_and_batch_sizes, circuit_commitments.clone(), varuna_version);
 
@@ -442,8 +418,8 @@ where
 
         let prover_state = AHPForR1CS::<_, SM>::prover_first_round(prover_state, zk_rng)?;
 
-        let first_round_comm_time = start_timer!(|| "Committing to first round polys");
         let (first_commitments, first_commitment_randomnesses) = {
+            let _first_round_comm_time = timing_span!("Committing to first round polys").entered();
             let first_round_oracles = prover_state.first_round_oracles.as_ref().unwrap();
             SonicKZG10::<E, FS>::commit(
                 universal_prover,
@@ -452,7 +428,6 @@ where
                 SM::ZK.then_some(zk_rng),
             )?
         };
-        end_timer!(first_round_comm_time);
 
         Self::absorb_labeled(&first_commitments, &mut sponge);
 
@@ -472,14 +447,15 @@ where
         let (second_oracles, prover_state) =
             AHPForR1CS::<_, SM>::prover_second_round(&verifier_first_message, prover_state, zk_rng)?;
 
-        let second_round_comm_time = start_timer!(|| "Committing to second round polys");
-        let (second_commitments, second_commitment_randomnesses) = SonicKZG10::<E, FS>::commit(
-            universal_prover,
-            &committer_key,
-            second_oracles.iter().map(Into::into),
-            SM::ZK.then_some(zk_rng),
-        )?;
-        end_timer!(second_round_comm_time);
+        let (second_commitments, second_commitment_randomnesses) = {
+            let _second_round_comm_time = timing_span!("Committing to second round polys").entered();
+            SonicKZG10::<E, FS>::commit(
+                universal_prover,
+                &committer_key,
+                second_oracles.iter().map(Into::into),
+                SM::ZK.then_some(zk_rng),
+            )?
+        };
 
         Self::absorb_labeled(&second_commitments, &mut sponge);
 
@@ -533,14 +509,15 @@ where
             varuna_version,
         )?;
 
-        let third_round_comm_time = start_timer!(|| "Committing to third round polys");
-        let (third_commitments, third_commitment_randomnesses) = SonicKZG10::<E, FS>::commit(
-            universal_prover,
-            &committer_key,
-            third_oracles.iter().map(Into::into),
-            SM::ZK.then_some(zk_rng),
-        )?;
-        end_timer!(third_round_comm_time);
+        let (third_commitments, third_commitment_randomnesses) = {
+            let _third_round_comm_time = timing_span!("Committing to third round polys").entered();
+            SonicKZG10::<E, FS>::commit(
+                universal_prover,
+                &committer_key,
+                third_oracles.iter().map(Into::into),
+                SM::ZK.then_some(zk_rng),
+            )?
+        };
 
         match varuna_version {
             VarunaVersion::V1 => {
@@ -581,14 +558,15 @@ where
         let (prover_fourth_message, fourth_oracles, mut prover_state) =
             AHPForR1CS::<_, SM>::prover_fourth_round(&verifier_second_msg, &verifier_third_msg, prover_state, zk_rng)?;
 
-        let fourth_round_comm_time = start_timer!(|| "Committing to fourth round polys");
-        let (fourth_commitments, fourth_commitment_randomnesses) = SonicKZG10::<E, FS>::commit(
-            universal_prover,
-            &committer_key,
-            fourth_oracles.iter().map(Into::into),
-            SM::ZK.then_some(zk_rng),
-        )?;
-        end_timer!(fourth_round_comm_time);
+        let (fourth_commitments, fourth_commitment_randomnesses) = {
+            let _fourth_round_comm_time = timing_span!("Committing to fourth round polys").entered();
+            SonicKZG10::<E, FS>::commit(
+                universal_prover,
+                &committer_key,
+                fourth_oracles.iter().map(Into::into),
+                SM::ZK.then_some(zk_rng),
+            )?
+        };
 
         Self::absorb_labeled_with_sums(&fourth_commitments, &prover_fourth_message.sums, &mut sponge);
 
@@ -607,14 +585,15 @@ where
         // Fifth round
         let fifth_oracles = AHPForR1CS::<_, SM>::prover_fifth_round(verifier_fourth_msg, prover_state, zk_rng)?;
 
-        let fifth_round_comm_time = start_timer!(|| "Committing to fifth round polys");
-        let (fifth_commitments, fifth_commitment_randomnesses) = SonicKZG10::<E, FS>::commit(
-            universal_prover,
-            &committer_key,
-            fifth_oracles.iter().map(Into::into),
-            SM::ZK.then_some(zk_rng),
-        )?;
-        end_timer!(fifth_round_comm_time);
+        let (fifth_commitments, fifth_commitment_randomnesses) = {
+            let _fifth_round_comm_time = timing_span!("Committing to fifth round polys").entered();
+            SonicKZG10::<E, FS>::commit(
+                universal_prover,
+                &committer_key,
+                fifth_oracles.iter().map(Into::into),
+                SM::ZK.then_some(zk_rng),
+            )?
+        };
 
         Self::absorb_labeled(&fifth_commitments, &mut sponge);
 
@@ -686,30 +665,36 @@ where
 
         // Compute the AHP verifier's query set.
         let (query_set, verifier_state) = AHPForR1CS::<_, SM>::verifier_query_set(verifier_state);
-        dev_println!("Final challenge gamma: {:?}", verifier_state.gamma);
-        let lc_s = AHPForR1CS::<_, SM>::construct_linear_combinations(
-            &public_inputs,
-            &polynomials,
-            &prover_third_message,
-            &prover_fourth_message,
-            &verifier_state,
-            varuna_version,
-        )?;
+        trace!("Final challenge gamma: {:?}", verifier_state.gamma);
+        let memoized = MemoizedEvaluations { inner: &polynomials, memo: Default::default() };
+        let lc_s = {
+            let _lc_time = timing_span!("Constructing linear combinations").entered();
+            AHPForR1CS::<_, SM>::construct_linear_combinations(
+                &public_inputs,
+                &memoized,
+                &prover_third_message,
+                &prover_fourth_message,
+                &verifier_state,
+                varuna_version,
+            )?
+        };
 
-        let eval_time = start_timer!(|| "Evaluating linear combinations over query set");
-        let mut evaluations = std::collections::BTreeMap::new();
-        for (label, (_, point)) in query_set.to_set() {
-            if !AHPForR1CS::<E::Fr, SM>::LC_WITH_ZERO_EVAL.contains(&label.as_str()) {
-                let lc = lc_s.get(&label).ok_or_else(|| AHPError::MissingEval(label.to_string()))?;
-                let evaluation = polynomials.get_lc_eval(lc, point)?;
-                evaluations.insert(label, evaluation);
+        let evaluations = {
+            let _eval_time = timing_span!("Evaluating linear combinations over query set").entered();
+            let mut evaluations = std::collections::BTreeMap::new();
+            for (label, (_, point)) in query_set.to_set() {
+                if !AHPForR1CS::<E::Fr, SM>::LC_WITH_ZERO_EVAL.contains(&label.as_str()) {
+                    let lc = lc_s.get(&label).ok_or_else(|| AHPError::MissingEval(label.to_string()))?;
+                    let evaluation = memoized.get_lc_eval(lc, point)?;
+                    evaluations.insert(label, evaluation);
+                }
             }
-        }
+            proof::Evaluations::from_map(&evaluations, batch_sizes.clone())
+        };
 
-        let evaluations = proof::Evaluations::from_map(&evaluations, batch_sizes.clone());
-        end_timer!(eval_time);
-
+        let absorb_time = timing_span!("Absorbing evaluations").entered();
         sponge.absorb_nonnative_field_elements(evaluations.to_field_elements());
+        drop(absorb_time);
 
         let pc_proof = SonicKZG10::<E, FS>::open_combinations(
             universal_prover,
@@ -732,7 +717,6 @@ where
         proof.check_batch_sizes()?;
         ensure!(proof.pc_proof.is_hiding() == SM::ZK);
 
-        end_timer!(prover_time);
         Ok(proof)
     }
 
@@ -782,26 +766,7 @@ where
         let mut circuit_infos = BTreeMap::new();
         let mut circuit_ids = Vec::with_capacity(keys_to_inputs.len());
 
-        #[cfg(feature = "snark-print")]
-        {
-            // Display the batch sizes and (padded) public inputs
-            println!(
-                "[Varuna::verify_batch] Batch sizes: {:?}\n",
-                keys_to_inputs.values().map(|instances| instances.len()).collect_vec()
-            );
-
-            for (i, (circuit, public_inputs)) in keys_to_inputs.iter().enumerate() {
-                println!("  - Circuit {i}: {} ({} instance(s))\n", circuit.id, public_inputs.len());
-                for (j, public_input) in public_inputs.iter().enumerate() {
-                    let public_input = public_input.borrow().to_field_elements()?;
-                    println!("    - Instance {j}");
-                    for (k, value) in public_input.iter().enumerate() {
-                        println!("      - {k}: {value}");
-                    }
-                    println!("\n");
-                }
-            }
-        }
+        trace!("[Varuna::verify_batch] Batch sizes: {batch_sizes_vec:?}");
 
         for (&vk, &public_inputs_i) in keys_to_inputs.iter() {
             max_num_constraints = max_num_constraints.max(vk.circuit_info.num_constraints);
@@ -826,6 +791,11 @@ where
                     Ok(input)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            trace!(
+                "[Varuna::verify_batch] Circuit {}: {} instance(s), public inputs: {input_fields:?}",
+                vk.id,
+                input_fields.len()
+            );
 
             let (padded_public_inputs_i, parsed_public_inputs_i): (Vec<_>, Vec<_>) = {
                 input_fields
@@ -835,7 +805,7 @@ where
                         let mut new_input = Vec::with_capacity(input_len);
                         new_input.extend_from_slice(input);
                         new_input.resize(input_len, E::Fr::zero());
-                        dev_println!("[verify Batch] Number of padded public variables: {}", new_input.len());
+                        trace!("[verify Batch] Number of padded public variables: {}", new_input.len());
                         let unformatted = prover::ConstraintSystem::unformat_public_input(&new_input);
                         (new_input, unformatted)
                     })
@@ -866,14 +836,14 @@ where
             !proof.pc_proof.is_hiding() & comms.mask_poly.is_none()
         };
         if !proof_has_correct_zk_mode {
-            dev_eprintln!(
+            debug!(
                 "Found `mask_poly` in the first round when not expected, or proof has incorrect hiding mode ({})",
                 proof.pc_proof.is_hiding()
             );
             return Ok(false);
         }
 
-        let verifier_time = start_timer!(|| format!("Varuna::Verify with batch sizes: {batch_sizes:?}"));
+        let _verifier_time = timing_span!("Varuna::Verify", ?batch_sizes).entered();
 
         let first_round_info = AHPForR1CS::<E::Fr, SM>::first_round_polynomial_info(batch_sizes.iter());
 
@@ -950,32 +920,33 @@ where
         let fifth_commitments = [LabeledCommitment::new_with_info(&fifth_round_info["h_2"], comms.h_2)];
 
         let circuit_commitments = keys_to_inputs.keys().map(|vk| vk.circuit_commitments.as_slice());
-        dev_println!("inputs_and_batch_sizes: {inputs_and_batch_sizes:?}");
+        trace!("inputs_and_batch_sizes: {inputs_and_batch_sizes:?}");
         let mut sponge =
             Self::init_sponge(fs_parameters, &inputs_and_batch_sizes, circuit_commitments.clone(), varuna_version);
 
         // --------------------------------------------------------------------
         // First round
-        let first_round_time = start_timer!(|| "First round");
-        Self::absorb_labeled(&first_commitments, &mut sponge);
-        let (_, verifier_state) = AHPForR1CS::<_, SM>::verifier_first_round(
-            &batch_sizes,
-            &circuit_infos,
-            max_constraint_domain,
-            max_variable_domain,
-            max_non_zero_domain,
-            &mut sponge,
-        )?;
-        end_timer!(first_round_time);
+        let (_, verifier_state) = {
+            let _first_round_time = timing_span!("First round").entered();
+            Self::absorb_labeled(&first_commitments, &mut sponge);
+            AHPForR1CS::<_, SM>::verifier_first_round(
+                &batch_sizes,
+                &circuit_infos,
+                max_constraint_domain,
+                max_variable_domain,
+                max_non_zero_domain,
+                &mut sponge,
+            )?
+        };
         // --------------------------------------------------------------------
 
         // --------------------------------------------------------------------
         // Second round
-        let second_round_time = start_timer!(|| "Second round");
-        Self::absorb_labeled(&second_commitments, &mut sponge);
-        let (_, verifier_state) =
-            AHPForR1CS::<_, SM>::verifier_second_round(verifier_state, &mut sponge, varuna_version)?;
-        end_timer!(second_round_time);
+        let (_, verifier_state) = {
+            let _second_round_time = timing_span!("Second round").entered();
+            Self::absorb_labeled(&second_commitments, &mut sponge);
+            AHPForR1CS::<_, SM>::verifier_second_round(verifier_state, &mut sponge, varuna_version)?
+        };
         // --------------------------------------------------------------------
 
         // --------------------------------------------------------------------
@@ -984,7 +955,7 @@ where
             match varuna_version {
                 VarunaVersion::V1 => verifier_state,
                 VarunaVersion::V2 | VarunaVersion::V3 => {
-                    let prepare_third_round_time = start_timer!(|| "Prep third round");
+                    let _prepare_third_round_time = timing_span!("Prep third round").entered();
                     Self::absorb_sums(&proof.third_msg.sums.clone().into_iter().flatten().collect_vec(), &mut sponge);
                     let (_, verifier_state) = AHPForR1CS::<_, SM>::verifier_prepare_third_round(
                         verifier_state,
@@ -993,7 +964,6 @@ where
                         &mut sponge,
                         varuna_version,
                     )?;
-                    end_timer!(prepare_third_round_time);
                     verifier_state
                 }
             }
@@ -1002,39 +972,40 @@ where
 
         // --------------------------------------------------------------------
         // Third round
-        let third_round_time = start_timer!(|| "Third round");
-        match varuna_version {
-            VarunaVersion::V1 => {
-                Self::absorb_labeled_with_sums(
-                    &third_commitments,
-                    &proof.third_msg.sums.clone().into_iter().flatten().collect_vec(),
-                    &mut sponge,
-                );
+        let (_, verifier_state) = {
+            let _third_round_time = timing_span!("Third round").entered();
+            match varuna_version {
+                VarunaVersion::V1 => {
+                    Self::absorb_labeled_with_sums(
+                        &third_commitments,
+                        &proof.third_msg.sums.clone().into_iter().flatten().collect_vec(),
+                        &mut sponge,
+                    );
+                }
+                VarunaVersion::V2 | VarunaVersion::V3 => {
+                    Self::absorb_labeled(&third_commitments, &mut sponge);
+                }
             }
-            VarunaVersion::V2 | VarunaVersion::V3 => {
-                Self::absorb_labeled(&third_commitments, &mut sponge);
-            }
-        }
-        let (_, verifier_state) = AHPForR1CS::<_, SM>::verifier_third_round(verifier_state, &mut sponge)?;
-        end_timer!(third_round_time);
+            AHPForR1CS::<_, SM>::verifier_third_round(verifier_state, &mut sponge)?
+        };
         // --------------------------------------------------------------------
 
         // --------------------------------------------------------------------
         // Fourth round
-        let fourth_round_time = start_timer!(|| "Fourth round");
-
-        Self::absorb_labeled_with_sums(&fourth_commitments, &proof.fourth_msg.sums, &mut sponge);
-        let (_, verifier_state) = AHPForR1CS::<_, SM>::verifier_fourth_round(verifier_state, &mut sponge)?;
-        end_timer!(fourth_round_time);
+        let (_, verifier_state) = {
+            let _fourth_round_time = timing_span!("Fourth round").entered();
+            Self::absorb_labeled_with_sums(&fourth_commitments, &proof.fourth_msg.sums, &mut sponge);
+            AHPForR1CS::<_, SM>::verifier_fourth_round(verifier_state, &mut sponge)?
+        };
         // --------------------------------------------------------------------
 
         // --------------------------------------------------------------------
         // Fifth round
-        let fifth_round_time = start_timer!(|| "Fifth round");
-
-        Self::absorb_labeled(&fifth_commitments, &mut sponge);
-        let verifier_state = AHPForR1CS::<_, SM>::verifier_fifth_round(verifier_state, &mut sponge)?;
-        end_timer!(fifth_round_time);
+        let verifier_state = {
+            let _fifth_round_time = timing_span!("Fifth round").entered();
+            Self::absorb_labeled(&fifth_commitments, &mut sponge);
+            AHPForR1CS::<_, SM>::verifier_fifth_round(verifier_state, &mut sponge)?
+        };
         // --------------------------------------------------------------------
 
         // Collect degree bounds for commitments. Indexed polynomials have *no*
@@ -1059,11 +1030,13 @@ where
             .chain(fifth_commitments)
             .collect();
 
-        let query_set_time = start_timer!(|| "Constructing query set");
+        let query_set_time = timing_span!("Constructing query set").entered();
         let (query_set, verifier_state) = AHPForR1CS::<_, SM>::verifier_query_set(verifier_state);
-        end_timer!(query_set_time);
+        drop(query_set_time);
 
+        let absorb_time = timing_span!("Absorbing evaluations").entered();
         sponge.absorb_nonnative_field_elements(proof.evaluations.to_field_elements());
+        drop(absorb_time);
 
         let mut evaluations = Evaluations::new();
 
@@ -1089,37 +1062,61 @@ where
             }
         }
 
-        let lc_time = start_timer!(|| "Constructing linear combinations");
-        let lc_s = AHPForR1CS::<_, SM>::construct_linear_combinations(
-            &public_inputs,
-            &evaluations,
-            &proof.third_msg,
-            &proof.fourth_msg,
-            &verifier_state,
-            varuna_version,
-        )?;
-        end_timer!(lc_time);
+        let lc_s = {
+            let _lc_time = timing_span!("Constructing linear combinations").entered();
+            AHPForR1CS::<_, SM>::construct_linear_combinations(
+                &public_inputs,
+                &evaluations,
+                &proof.third_msg,
+                &proof.fourth_msg,
+                &verifier_state,
+                varuna_version,
+            )?
+        };
 
-        let pc_time = start_timer!(|| "Checking linear combinations with PC");
-        let evaluations_are_correct = SonicKZG10::<E, FS>::check_combinations(
-            universal_verifier,
-            lc_s.values(),
-            &commitments,
-            &query_set.to_set(),
-            &evaluations,
-            &proof.pc_proof,
-            &mut sponge,
-        )?;
-        end_timer!(pc_time);
+        let evaluations_are_correct = {
+            let _pc_time = timing_span!("Checking linear combinations with PC").entered();
+            SonicKZG10::<E, FS>::check_combinations(
+                universal_verifier,
+                lc_s.values(),
+                &commitments,
+                &query_set.to_set(),
+                &evaluations,
+                &proof.pc_proof,
+                &mut sponge,
+            )?
+        };
 
         if !evaluations_are_correct {
-            dev_eprintln!("SonicKZG10::Check failed using final challenge gamma: {:?}", verifier_state.gamma);
+            debug!("SonicKZG10::Check failed using final challenge gamma: {:?}", verifier_state.gamma);
         }
 
-        end_timer!(verifier_time, || format!(
-            " SonicKZG10::Check for AHP Verifier linear equations: {}",
-            evaluations_are_correct & proof_has_correct_zk_mode
-        ));
         Ok(evaluations_are_correct & proof_has_correct_zk_mode)
+    }
+}
+
+/// Memoizes the wrapped provider's evaluations by label and point, so distinct
+/// linear combinations must not share a label.
+#[derive(Debug)]
+struct MemoizedEvaluations<'a, F: PrimeField, E> {
+    inner: &'a E,
+    memo: std::cell::RefCell<Evaluations<F>>,
+}
+
+impl<F: PrimeField, E> crate::sealed::Sealed for MemoizedEvaluations<'_, F, E> {}
+
+impl<F: PrimeField, E: EvaluationsProvider<F>> EvaluationsProvider<F> for MemoizedEvaluations<'_, F, E> {
+    fn get_lc_eval(&self, lc: &crate::polycommit::sonic_pc::LinearCombination<F>, point: F) -> Result<F> {
+        let key = (lc.label.clone(), point);
+        if let Some(eval) = self.memo.borrow().get(&key).copied() {
+            return Ok(eval);
+        }
+        let eval = self.inner.get_lc_eval(lc, point)?;
+        self.memo.borrow_mut().insert(key, eval);
+        Ok(eval)
+    }
+
+    fn has_lc_eval(&self, lc: &crate::polycommit::sonic_pc::LinearCombination<F>, point: F) -> bool {
+        self.inner.has_lc_eval(lc, point)
     }
 }

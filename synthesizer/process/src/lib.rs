@@ -15,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
-// #![warn(clippy::cast_possible_truncation)]
+#![warn(clippy::cast_possible_truncation)]
 // TODO (howardwu): Update the return type on `execute` after stabilizing the interface.
 #![allow(clippy::type_complexity)]
 
@@ -24,6 +24,8 @@ extern crate snarkvm_console as console;
 
 mod cost;
 pub use cost::*;
+
+pub mod aleo_protocol_controls;
 
 mod stack;
 pub use stack::*;
@@ -37,8 +39,7 @@ mod evaluate;
 mod execute;
 mod finalize;
 mod view;
-#[cfg(feature = "history")]
-pub use view::evaluate_view_with_stack_at_height;
+
 mod verify_deployment;
 mod verify_execution;
 mod verify_fee;
@@ -83,23 +84,29 @@ use snarkvm_synthesizer_program::{
     StackTrait,
 };
 use snarkvm_synthesizer_snark::{ProvingKey, UniversalSRS, VerifyingKey};
-use snarkvm_utilities::{defer, dev_println};
+use snarkvm_utilities::{
+    defer,
+    locks::{Mutex, MutexGuard, RwLock},
+    timing_event,
+    timing_span,
+    tracing::trace,
+};
 
-use aleo_std::prelude::{finish, lap, timer};
 use indexmap::{IndexMap, IndexSet};
 
-#[cfg(feature = "locktick")]
-use locktick::{
-    LockGuard,
-    parking_lot::{Mutex, RwLock},
-};
-use parking_lot::MutexGuard;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+
+/// The kind of a key that [`Process::execution_keys`] returns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExecutionKeyKind {
+    /// A function's key, which `execute` synthesizes unless its proving key is held.
+    Function,
+    /// A record's translation key, which `execute` synthesizes unless its proving and verifying keys are held.
+    Translation,
+}
 
 // Note: a `Process` and all of its fields are meant to be completely stateless. They have no
 // notion of block height or consensus version.
@@ -119,10 +126,7 @@ pub struct Process<N: Network> {
 /// affect the state of the stacks.
 pub struct ProcessExclusiveGuard<'a, N: Network> {
     process: &'a Process<N>,
-    #[cfg(not(feature = "locktick"))]
     _guard: MutexGuard<'a, ()>,
-    #[cfg(feature = "locktick")]
-    _guard: LockGuard<MutexGuard<'a, ()>>,
 }
 
 impl<'a, N: Network> std::ops::Deref for ProcessExclusiveGuard<'a, N> {
@@ -202,10 +206,8 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
     /// Note. This method should **NOT** be used by the on-chain VM to add new program, use `finalize_deployment` or `load_deployment` instead instead.
     #[inline]
     pub fn add_program(&self, program: &Program<N>) -> Result<()> {
-        // Initialize the 'credits.aleo' program ID.
-        let credits_program_id = ProgramID::<N>::from_str("credits.aleo")?;
-        // If the program is not 'credits.aleo', compute the program stack, and add it to the process.
-        if program.id() != &credits_program_id {
+        // If the program is not built in ('credits.aleo' or the freeze program), compute the program stack, and add it to the process.
+        if !aleo_protocol_controls::is_built_in_program(program.id()) {
             self.add_stack(Stack::new(self.process, program)?);
         }
         Ok(())
@@ -216,10 +218,8 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
     /// Note. This method should **NOT** be used by the on-chain VM to add new program, use `finalize_deployment` or `load_deployment` instead instead.
     #[inline]
     pub fn add_program_with_edition(&self, program: &Program<N>, edition: u16) -> Result<()> {
-        // Initialize the 'credits.aleo' program ID.
-        let credits_program_id = ProgramID::<N>::from_str("credits.aleo")?;
-        // If the program is not 'credits.aleo', compute the program stack, and add it to the process.
-        if program.id() != &credits_program_id {
+        // If the program is not built in ('credits.aleo' or the freeze program), compute the program stack, and add it to the process.
+        if !aleo_protocol_controls::is_built_in_program(program.id()) {
             let stack = Stack::new_raw(self.process, program, edition)?;
             stack.initialize_and_check(self.process)?;
             self.add_stack(stack);
@@ -233,15 +233,13 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
     /// Note. This method should **NOT** be used by the on-chain VM to add new program, use `finalize_deployment` or `load_deployment` instead instead.
     #[inline]
     pub fn add_programs_with_editions(&self, programs: &[(Program<N>, u16)]) -> Result<()> {
-        // Initialize the 'credits.aleo' program ID.
-        let credits_program_id = ProgramID::<N>::from_str("credits.aleo")?;
         // Defer cleanup of the uncommitted stacks.
         defer! {
             self.revert_stacks()
         }
-        // Initialize raw stacks for each of the programs, skipping `credits.aleo`.
+        // Initialize raw stacks for each of the programs, skipping the built-in programs.
         for (program, edition) in programs {
-            if program.id() != &credits_program_id {
+            if !aleo_protocol_controls::is_built_in_program(program.id()) {
                 self.stage_stack(Stack::new_raw(self.process, program, *edition)?)
             }
         }
@@ -298,7 +296,7 @@ impl<N: Network> Process<N> {
     /// Initializes a new process.
     #[inline]
     pub fn setup<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(rng: &mut R) -> Result<Self> {
-        let timer = timer!("Process:setup");
+        let timer = timing_span!("Process:setup").entered();
 
         // Initialize the process.
         let process = Self {
@@ -307,30 +305,32 @@ impl<N: Network> Process<N> {
             old_stacks: Default::default(),
             lock: Default::default(),
         };
-        lap!(timer, "Initialize process");
+        timing_event!("Initialize process");
 
         // Initialize the 'credits.aleo' program.
         let program = Program::credits()?;
-        lap!(timer, "Load credits program");
+        timing_event!("Load credits program");
 
         // Compute the 'credits.aleo' program stack.
         let stack = Stack::new(&process, &program)?;
-        lap!(timer, "Initialize stack");
+        timing_event!("Initialize stack");
 
         // Synthesize the 'credits.aleo' circuit keys.
         for function_name in program.functions().keys() {
             stack.synthesize_key::<A, _>(function_name, rng)?;
-            lap!(timer, "Synthesize circuit keys for {function_name}");
+            timing_event!("Synthesize circuit keys for {function_name}");
         }
         let rng = &mut rand::rng();
         let credits_record_name = Identifier::<N>::from_str("credits").unwrap(); // Safe: "credits" is always a valid identifier.
         stack.synthesize_translation_key::<A, _>(&credits_record_name, rng)?;
-        lap!(timer, "Synthesize credits program keys");
+        timing_event!("Synthesize credits program keys");
 
         // Add the 'credits.aleo' stack to the process.
         process.lock().add_stack(stack);
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
+        process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
-        finish!(timer);
+        drop(timer);
         // Return the process.
         Ok(process)
     }
@@ -381,7 +381,7 @@ impl<N: Network> Process<N> {
     /// Initializes a new process.
     #[inline]
     pub fn load() -> Result<Self> {
-        let timer = timer!("Process::load");
+        let timer = timing_span!("Process::load").entered();
 
         // Initialize the process.
         let process = Self {
@@ -390,15 +390,15 @@ impl<N: Network> Process<N> {
             old_stacks: Default::default(),
             lock: Default::default(),
         };
-        lap!(timer, "Initialize process");
+        timing_event!("Initialize process");
 
         // Initialize the 'credits.aleo' program.
         let program = Program::credits()?;
-        lap!(timer, "Load credits program");
+        timing_event!("Load credits program");
 
         // Compute the 'credits.aleo' program stack.
         let stack = Stack::new(&process, &program)?;
-        lap!(timer, "Initialize stack");
+        timing_event!("Initialize stack");
 
         // Synthesize the 'credits.aleo' verifying keys.
         for function_name in program.functions().keys() {
@@ -410,7 +410,7 @@ impl<N: Network> Process<N> {
             let num_variables = verifying_key.circuit_info.num_public_and_private_variables as u64;
             // Insert the verifying key.
             stack.insert_verifying_key(function_name, VerifyingKey::new(verifying_key.clone(), num_variables))?;
-            lap!(timer, "Load verifying key for {function_name}");
+            timing_event!("Load verifying key for {function_name}");
         }
 
         // Load the verifying key for translating the native credits record.
@@ -418,12 +418,15 @@ impl<N: Network> Process<N> {
         let verifying_key = N::translation_credits_verifying_key();
         let num_variables = verifying_key.circuit_info.num_public_and_private_variables as u64;
         stack.insert_verifying_key(&record_name, VerifyingKey::new(verifying_key.clone(), num_variables))?;
-        lap!(timer, "Load circuit keys");
+        timing_event!("Load circuit keys");
 
         // Add the stack to the process.
         process.lock().add_stack(stack);
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
+        process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
-        finish!(timer, "Process::load");
+        timing_event!("Process::load");
+        drop(timer);
         // Return the process.
         Ok(process)
     }
@@ -431,7 +434,7 @@ impl<N: Network> Process<N> {
     /// Initializes a new process with the V0 credits.aleo verifiying keys.
     #[inline]
     pub fn load_v0() -> Result<Self> {
-        let timer = timer!("Process::load_v0");
+        let timer = timing_span!("Process::load_v0").entered();
 
         // Initialize the process.
         let process = Self {
@@ -440,15 +443,15 @@ impl<N: Network> Process<N> {
             old_stacks: Default::default(),
             lock: Default::default(),
         };
-        lap!(timer, "Initialize process");
+        timing_event!("Initialize process");
 
         // Initialize the 'credits.aleo' program.
         let program = Program::credits()?;
-        lap!(timer, "Load credits program");
+        timing_event!("Load credits program");
 
         // Compute the 'credits.aleo' program stack.
         let stack = Stack::new(&process, &program)?;
-        lap!(timer, "Initialize stack");
+        timing_event!("Initialize stack");
 
         // Synthesize the 'credits.aleo' verifying keys.
         for function_name in program.functions().keys() {
@@ -460,14 +463,17 @@ impl<N: Network> Process<N> {
             let num_variables = verifying_key.circuit_info.num_public_and_private_variables as u64;
             // Insert the verifying key.
             stack.insert_verifying_key(function_name, VerifyingKey::new(verifying_key.clone(), num_variables))?;
-            lap!(timer, "Load verifying key for {function_name}");
+            timing_event!("Load verifying key for {function_name}");
         }
-        lap!(timer, "Load circuit keys");
+        timing_event!("Load circuit keys");
 
         // Add the stack to the process.
         process.lock().add_stack(stack);
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
+        process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
-        finish!(timer, "Process::load_v0");
+        timing_event!("Process::load_v0");
+        drop(timer);
         // Return the process.
         Ok(process)
     }
@@ -492,6 +498,8 @@ impl<N: Network> Process<N> {
 
         // Add the stack to the process.
         process.lock().add_stack(stack);
+        // Add the built-in freeze program, which imports 'credits.aleo', without its verifying key, as for 'credits.aleo' here.
+        process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, false)?);
 
         // Return the process.
         Ok(process)
@@ -640,6 +648,64 @@ impl<N: Network> Process<N> {
         Ok(())
     }
 
+    /// Returns the keys that executing the given authorization uses, as pairs of a program ID and a function or
+    /// record name, each mapped to its [`ExecutionKeyKind`] and whether `execute` needs to synthesize it.
+    ///
+    /// These are the function key of each request, and the translation key of each record in the inputs and
+    /// outputs of a dynamic callee's function. The inclusion key is not among them: it is a network parameter, not a
+    /// key a stack holds, and `execute` neither uses nor synthesizes it.
+    ///
+    /// This takes each request's target and `is_dynamic` flag as given, without checking them against the call that
+    /// takes the request. The result is exact for requests that `Stack::authorize_requests` accepts.
+    ///
+    /// `execute` consumes the requests, and clones of an authorization share them. Call this before executing the
+    /// authorization or any clone of it.
+    ///
+    /// Fails if a request or a translated record type names a program that is not loaded, a request names no function,
+    /// a translated record type names no record, or a program replaced during the call changes a key's kind.
+    #[inline]
+    pub fn execution_keys(
+        &self,
+        authorization: &Authorization<N>,
+    ) -> Result<IndexMap<(ProgramID<N>, Identifier<N>), (ExecutionKeyKind, bool)>> {
+        let mut keys = IndexMap::new();
+        // The bail is unreachable unless a program is replaced during this call without the upgrade checks.
+        let mut insert = |key: (ProgramID<N>, Identifier<N>), kind, missing| match keys.insert(key, (kind, missing)) {
+            Some((previous, _)) if previous != kind => bail!("'{}/{}' changed kind during this call", key.0, key.1),
+            _ => Ok(()),
+        };
+        for (index, request) in authorization.to_vec_deque().into_iter().enumerate() {
+            let stack = self.get_stack(request.program_id())?;
+            let function = stack.get_function_ref(request.function_name())?;
+            insert(
+                (*request.program_id(), *request.function_name()),
+                ExecutionKeyKind::Function,
+                !stack.contains_proving_key(request.function_name()),
+            )?;
+            // The root request has no caller, so `execute` translates none of its records.
+            if index == 0 || !request.is_dynamic() {
+                continue;
+            }
+            let inputs = function.inputs().iter().map(|input| input.value_type());
+            for value_type in inputs.chain(function.outputs().iter().map(|output| output.value_type())) {
+                let (program_id, record_name) = match value_type {
+                    ValueType::Record(record_name) => (*request.program_id(), *record_name),
+                    ValueType::ExternalRecord(locator) => (*locator.program_id(), *locator.resource()),
+                    _ => continue,
+                };
+                let record_stack = self.get_stack(program_id)?;
+                ensure!(
+                    record_stack.program().contains_record(&record_name),
+                    "Record '{program_id}/{record_name}' is not defined."
+                );
+                let held = record_stack.contains_proving_key(&record_name)
+                    && record_stack.contains_verifying_key(&record_name);
+                insert((program_id, record_name), ExecutionKeyKind::Translation, !held)?;
+            }
+        }
+        Ok(keys)
+    }
+
     /// Synthesizes the proving and verifying key for the given program ID and function name.
     #[inline]
     pub fn synthesize_key<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
@@ -670,10 +736,9 @@ pub mod test_helpers {
     use console::{account::PrivateKey, network::MainnetV0, program::Identifier};
     use snarkvm_ledger_block::Transition;
     use snarkvm_ledger_query::Query;
-    use snarkvm_ledger_store::{BlockStore, helpers::memory::BlockMemory};
+    use snarkvm_ledger_store::{BlockStore, StorageMode, helpers::memory::BlockMemory};
     use snarkvm_synthesizer_program::Program;
 
-    use aleo_std::StorageMode;
     use std::sync::OnceLock;
 
     type CurrentNetwork = MainnetV0;

@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-algorithms"
-version = "4.11.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Algorithms for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -43,13 +43,13 @@ bench = false
 name = "varuna"
 path = "benches/snark/varuna.rs"
 harness = false
-required-features = [ "test" ]
+required-features = [ "test-helpers", "filesystem" ]
 
 [[bench]]
 name = "varuna_verifier"
 path = "benches/snark/varuna_verifier.rs"
 harness = false
-required-features = [ "test" ]
+required-features = [ "test-helpers", "filesystem" ]
 
 [dependencies.snarkvm-curves]
 workspace = true
@@ -67,24 +67,22 @@ workspace = true
 workspace = true
 optional = true
 
-[dependencies.aleo-std]
-workspace = true
+[dependencies.ahash]
+version = "0.8"
+default-features = false
+features = [ "std", "no-rng" ]
 
 [dependencies.anyhow]
 workspace = true
 
-[dependencies.blake2]
-version = "0.10"
-default-features = true
+[dependencies.blake2s_simd]
+workspace = true
 
 [dependencies.cfg-if]
 workspace = true
 
-[dependencies.fxhash]
-version = "0.2.1"
-
 [dependencies.hashbrown]
-version = "0.15"
+version = "0.17"
 
 [dependencies.hex]
 workspace = true
@@ -118,6 +116,10 @@ workspace = true
 [dependencies.num-traits]
 workspace = true
 
+[dev-dependencies.snarkvm-utilities]
+workspace = true
+features = [ "storage", "test-helpers" ]
+
 [dev-dependencies.expect-test]
 workspace = true
 
@@ -134,20 +136,12 @@ features = [ "preserve_order" ]
 [dev-dependencies.serial_test]
 workspace = true
 
-[dev-dependencies.snarkvm-parameters]
+[dev-dependencies.tracing-subscriber]
 workspace = true
-features = [ "filesystem" ]
+features = [ "env-filter" ]
 
 [features]
-cuda = [ "snarkvm-algorithms-cuda" ]
-locktick = [ "snarkvm-parameters/locktick" ]
-profiler = [ "aleo-std/profiler" ]
-test = [ ]
-serial = [
-  "snarkvm-curves/serial",
-  "snarkvm-fields/serial",
-  "snarkvm-utilities/serial"
-]
-test_exports = [ ]
-dev-print = [ "snarkvm-utilities/dev-print" ]
-snark-print = [ ]
+cuda = [ "dep:snarkvm-algorithms-cuda" ]
+filesystem = [ "snarkvm-parameters/filesystem" ]
+# Helpers for tests. They are not part of the API, and semver does not cover them.
+test-helpers = [ ]

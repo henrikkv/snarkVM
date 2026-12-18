@@ -15,15 +15,11 @@
 
 use console::{account::Address, network::prelude::*};
 use snarkvm_ledger_committee::{Committee, MIN_DELEGATOR_STAKE};
+use snarkvm_utilities::locks::Mutex;
 
 use indexmap::IndexMap;
 use std::sync::atomic::AtomicU64;
 
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::Mutex;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::Mutex;
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 /// A safety bound (sanity-check) for the coinbase reward.
@@ -164,11 +160,30 @@ pub fn staking_rewards<N: Network>(
 
     if tracing::enabled!(tracing::Level::TRACE) {
         let invalid_validator_stake = invalid_validator_stake.load(std::sync::atomic::Ordering::Relaxed);
-        trace!("Total stake invalidated due to validator not in committee: {invalid_validator_stake}");
+        if invalid_validator_stake != 0 {
+            trace!("Total stake invalidated due to validator not in committee: {invalid_validator_stake}");
+        }
     }
 
     // Return the result.
     staking_rewards
+}
+
+/// Returns each staker's reward at this block, as `(staker, (validator, reward))`.
+///
+/// `next_stakers` is the map already produced by [`staking_rewards`]. A staker who receives
+/// nothing, or who is absent from `next_stakers`, is stored with reward `0`.
+pub fn staking_rewards_historical_mapping<N: Network>(
+    stakers: &IndexMap<Address<N>, (Address<N>, u64)>,
+    next_stakers: &IndexMap<Address<N>, (Address<N>, u64)>,
+) -> IndexMap<Address<N>, (Address<N>, u64)> {
+    stakers
+        .iter()
+        .map(|(staker, (validator, stake))| {
+            let reward = next_stakers.get(staker).map(|(_, new_stake)| new_stake.saturating_sub(*stake)).unwrap_or(0);
+            (*staker, (*validator, reward))
+        })
+        .collect()
 }
 
 /// Returns the proving rewards for a given coinbase reward and list of prover solutions.
@@ -276,7 +291,7 @@ mod tests {
         println!("staking_rewards: {}ms", timer.elapsed().as_millis());
         assert_eq!(next_stakers.len(), all_stakers.len());
         for ((staker, (validator, stake)), (next_staker, (next_validator, next_stake))) in
-            all_stakers.into_iter().zip(next_stakers.into_iter())
+            all_stakers.into_iter().zip(next_stakers)
         {
             assert_eq!(staker, next_staker);
             assert_eq!(validator, next_validator);
@@ -315,7 +330,7 @@ mod tests {
         println!("staking_rewards: {}ms", timer.elapsed().as_millis());
         assert_eq!(next_stakers.len(), stakers.len());
         for ((staker, (validator, stake)), (next_staker, (next_validator, next_stake))) in
-            stakers.clone().into_iter().zip(next_stakers.clone().into_iter())
+            stakers.clone().into_iter().zip(next_stakers.clone())
         {
             assert_eq!(staker, next_staker);
             assert_eq!(validator, next_validator);
@@ -384,7 +399,7 @@ mod tests {
         println!("staking_rewards: {}ms", timer.elapsed().as_millis());
         assert_eq!(next_stakers.len(), stakers.len());
         for ((staker, (validator, stake)), (next_staker, (next_validator, next_stake))) in
-            stakers.into_iter().zip(next_stakers.into_iter())
+            stakers.into_iter().zip(next_stakers)
         {
             assert_eq!(staker, next_staker);
             assert_eq!(validator, next_validator);
@@ -511,5 +526,19 @@ mod tests {
         // Ensure a 0 coinbase reward case is empty.
         let rewards = proving_rewards::<CurrentNetwork>(vec![(address, 2)], 0);
         assert!(rewards.is_empty());
+    }
+
+    #[test]
+    fn test_historical_mapping_uses_the_supplied_next_stake() {
+        let rng = &mut TestRng::default();
+        let staker = Address::<CurrentNetwork>::rand(rng);
+        let missing = Address::<CurrentNetwork>::rand(rng);
+        let validator = Address::<CurrentNetwork>::rand(rng);
+        let current = indexmap! { staker => (validator, 10u64), missing => (validator, 4) };
+        // The next stake is supplied by the caller. This function does not recompute it.
+        let next = indexmap! { staker => (validator, 15u64) };
+        let rewards = staking_rewards_historical_mapping(&current, &next);
+        assert_eq!(rewards[&staker], (validator, 5));
+        assert_eq!(rewards[&missing], (validator, 0));
     }
 }

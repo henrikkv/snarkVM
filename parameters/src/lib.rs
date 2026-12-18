@@ -31,11 +31,12 @@ pub mod macros;
 pub mod errors;
 pub use errors::*;
 
-pub mod canary;
-
 pub mod mainnet;
 
 pub mod testnet;
+
+/// The built-in protocol controls program.
+pub const PROTOCOL_CONTROLS_PROGRAM_SOURCE: &str = include_str!("aleo_protocol_controls/aleo_protocol_controls.aleo");
 
 pub mod prelude {
     pub use crate::errors::*;

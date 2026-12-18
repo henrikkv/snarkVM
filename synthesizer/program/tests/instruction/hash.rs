@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::helpers::sample::{sample_finalize_registers, sample_registers};
+use crate::helpers::sample::{sample_finalize_registers, sample_registers, shared_process};
 
 use circuit::{AleoV0, Eject};
 use console::{
@@ -21,7 +21,7 @@ use console::{
     prelude::*,
     program::{ArrayType, Identifier, LiteralType, Plaintext, PlaintextType, Register, U32, Value},
 };
-use snarkvm_synthesizer_process::{Process, Stack};
+use snarkvm_synthesizer_process::Stack;
 use snarkvm_synthesizer_program::{
     HashBHP256,
     HashBHP256Raw,
@@ -230,7 +230,7 @@ fn sample_stack(
     let operands = vec![Operand::Register(r0)];
 
     // Initialize the stack.
-    let stack = Stack::new(&Process::load()?, &program)?;
+    let stack = Stack::new(shared_process(), &program)?;
 
     Ok((stack, operands, r1))
 }
@@ -276,11 +276,15 @@ fn check_hash<const VARIANT: u8>(
     let result_c = operation.finalize(&stack, None, &mut finalize_registers);
 
     // Check that either all operations failed, or all operations succeeded.
-    let all_failed = result_a.is_err() && result_b.is_err() && result_c.is_err();
-    let all_succeeded = result_a.is_ok() && result_b.is_ok() && result_c.is_ok();
+    // Execution only succeeds if its circuit is also satisfied.
+    let eval_is_ok = result_a.is_ok();
+    let exec_is_ok = result_b.is_ok() && <CurrentAleo as circuit::Environment>::is_satisfied();
+    let finalize_is_ok = result_c.is_ok();
+    let all_failed = !eval_is_ok && !exec_is_ok && !finalize_is_ok;
+    let all_succeeded = eval_is_ok && exec_is_ok && finalize_is_ok;
     assert!(
         all_failed || all_succeeded,
-        "The results of the evaluation, execution, and finalization should either all succeed or all fail"
+        "The results of the evaluation ({eval_is_ok}), execution ({exec_is_ok}), and finalization ({finalize_is_ok}) should either all succeed or all fail"
     );
 
     // If all operations succeeded, check that the outputs are consistent.

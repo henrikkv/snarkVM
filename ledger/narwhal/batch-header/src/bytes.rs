@@ -15,9 +15,27 @@
 
 use super::*;
 
-impl<N: Network> FromBytes for BatchHeader<N> {
-    /// Read the batch header either with or without checks on the data.
-    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
+impl<N: Network> BatchHeader<N> {
+    /// Reads the batch header either with or without checks on the data, decoding the
+    /// signature's compute key only if `cache` holds no earlier decode of the same bytes.
+    pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
+        let batch = Self::read_le_with_cache_uncounted(reader, unchecked, cache)?;
+        // Count the verified signature in the cache.
+        if !unchecked {
+            cache.count_verification(&batch.signature.compute_key());
+        }
+        Ok(batch)
+    }
+
+    /// Reads the batch header as `read_le_with_cache` does, but leaves its signature uncounted in `cache`.
+    ///
+    /// A reader of data that encloses the header calls it, and counts the signature once that data passes its
+    /// remaining checks.
+    pub fn read_le_with_cache_uncounted<R: Read>(
+        mut reader: R,
+        unchecked: bool,
+        cache: &mut ComputeKeyCache<N>,
+    ) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
@@ -51,6 +69,13 @@ impl<N: Network> FromBytes for BatchHeader<N> {
             // Insert the transmission ID.
             transmission_ids.insert(TransmissionID::read_le(&mut reader)?);
         }
+        // Ensure no transmission ID was repeated. A repeat is absorbed by the set
+        // before the batch ID is computed over it, so it leaves the batch ID and
+        // the signature intact while changing the bytes -- a second encoding of
+        // one batch header.
+        if transmission_ids.len() != num_transmission_ids as usize {
+            return Err(error("Duplicate transmission ID in batch header"));
+        }
 
         // Read the number of previous certificate IDs.
         let num_previous_certificate_ids = u16::read_le(&mut reader)?;
@@ -61,20 +86,21 @@ impl<N: Network> FromBytes for BatchHeader<N> {
             )));
         }
 
-        // Read the previous certificate ID bytes.
-        let mut previous_certificate_id_bytes =
-            vec![0u8; num_previous_certificate_ids as usize * Field::<N>::size_in_bytes()];
-        reader.read_exact(&mut previous_certificate_id_bytes)?;
         // Read the previous certificate IDs.
-        let previous_certificate_ids = cfg_chunks!(previous_certificate_id_bytes, Field::<N>::size_in_bytes())
-            .map(Field::read_le)
-            .collect::<Result<IndexSet<_>, _>>()?;
+        let mut previous_certificate_ids = IndexSet::with_capacity(num_previous_certificate_ids as usize);
+        for _ in 0..num_previous_certificate_ids {
+            previous_certificate_ids.insert(Field::read_le(&mut reader)?);
+        }
+        // Ensure no previous certificate ID was repeated, for the same reason.
+        if previous_certificate_ids.len() != num_previous_certificate_ids as usize {
+            return Err(error("Duplicate previous certificate ID in batch header"));
+        }
 
         // Read the signature.
+        let signature = Signature::read_le_with_cache(&mut reader, unchecked, cache)?;
 
         // Construct the batch.
         let batch = if unchecked {
-            let signature = Signature::read_le_unchecked(&mut reader)?;
             Self::from_unchecked(
                 author,
                 batch_id,
@@ -86,16 +112,31 @@ impl<N: Network> FromBytes for BatchHeader<N> {
                 signature,
             )
         } else {
-            let signature = Signature::read_le(&mut reader)?;
-            Self::from(author, round, timestamp, committee_id, transmission_ids, previous_certificate_ids, signature)
-                .map_err(io_error)?
+            Self::from_internal(
+                author,
+                round,
+                timestamp,
+                committee_id,
+                transmission_ids,
+                previous_certificate_ids,
+                signature,
+                Some(cache),
+            )
+            .map_err(io_error)?
         };
 
-        // Return the batch.
-        match batch.batch_id == batch_id {
-            true => Ok(batch),
-            false => Err(error("Invalid batch ID")),
+        // Ensure the batch ID matches.
+        if batch.batch_id != batch_id {
+            return Err(error("Invalid batch ID"));
         }
+        Ok(batch)
+    }
+}
+
+impl<N: Network> FromBytes for BatchHeader<N> {
+    /// Read the batch header either with or without checks on the data.
+    fn read_le_with_unchecked<R: Read>(reader: R, unchecked: bool) -> IoResult<Self> {
+        Self::read_le_with_cache(reader, unchecked, &mut ComputeKeyCache::default())
     }
 
     /// Reads the batch header from the buffer.
@@ -147,6 +188,7 @@ impl<N: Network> ToBytes for BatchHeader<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use console::account::ComputeKey;
 
     #[test]
     fn test_bytes() {
@@ -158,5 +200,176 @@ mod tests {
             assert_eq!(expected, BatchHeader::read_le(&expected_bytes[..]).unwrap());
             assert_eq!(expected, BatchHeader::read_le_unchecked(&expected_bytes[..]).unwrap());
         }
+    }
+
+    type CurrentNetwork = console::network::MainnetV0;
+
+    #[test]
+    fn test_cached_reads_reject_bad_signatures() {
+        let rng = &mut TestRng::default();
+        let author = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let headers: Vec<_> = (0..8)
+            .map(|_| {
+                crate::test_helpers::sample_batch_header_for_round_and_key_with_previous_certificate_ids(
+                    2,
+                    &author,
+                    (0..4).map(|_| Field::rand(rng)).collect(),
+                    rng,
+                )
+            })
+            .collect();
+        let mut cache = ComputeKeyCache::default();
+        for header in &headers {
+            let bytes = header.to_bytes_le().unwrap();
+            assert_eq!(header, &BatchHeader::read_le_with_cache(&bytes[..], false, &mut cache).unwrap());
+        }
+        assert!(cache.has_pk_sig_table(&ComputeKey::try_from(&author).unwrap()));
+
+        // With the author's table built, a bad response and another signer are still rejected.
+        let header = &headers[0];
+        let exact = header.to_bytes_le().unwrap();
+        let signature_at = exact.len() - Signature::<CurrentNetwork>::size_in_bytes();
+        let mut bad_response = exact.clone();
+        bad_response[signature_at + 32] ^= 1;
+        let mut other_signer = exact.clone();
+        let other = PrivateKey::<CurrentNetwork>::new(rng).unwrap().sign(&[header.batch_id()], rng).unwrap();
+        other_signer[signature_at..].copy_from_slice(&other.to_bytes_le().unwrap());
+        for bytes in [bad_response, other_signer] {
+            assert!(BatchHeader::<CurrentNetwork>::read_le_with_cache(&bytes[..], false, &mut cache).is_err());
+        }
+    }
+
+    #[test]
+    fn test_rejected_headers_build_no_tables() {
+        let rng = &mut TestRng::default();
+        let author = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let header = crate::test_helpers::sample_batch_header_for_round_and_key_with_previous_certificate_ids(
+            2,
+            &author,
+            (0..4).map(|_| Field::rand(rng)).collect(),
+            rng,
+        );
+        // A wrong serialized batch ID, after the version byte. The signature still covers the computed ID.
+        let mut bad_batch_id = header.to_bytes_le().unwrap();
+        bad_batch_id[1..33].copy_from_slice(&Field::<CurrentNetwork>::rand(rng).to_bytes_le().unwrap());
+
+        let mut cache = ComputeKeyCache::default();
+        for _ in 0..8 {
+            assert!(BatchHeader::<CurrentNetwork>::read_le_with_cache(&bad_batch_id[..], false, &mut cache).is_err());
+        }
+        assert!(!cache.has_pk_sig_table(&ComputeKey::try_from(&author).unwrap()));
+    }
+
+    #[test]
+    fn test_signature_errors_with_cache_match_signature_reader() {
+        let rng = &mut TestRng::default();
+        let header = crate::test_helpers::sample_batch_header(rng);
+        let exact = header.to_bytes_le().unwrap();
+        let signature_at = exact.len() - Signature::<CurrentNetwork>::size_in_bytes();
+
+        // A non-canonical challenge, and an x-coordinate past the field modulus in `pk_sig`.
+        let mut bad_challenge = exact.clone();
+        bad_challenge[signature_at..signature_at + 32].fill(0xFF);
+        let mut bad_compute_key = exact.clone();
+        bad_compute_key[signature_at + 64..signature_at + 96].fill(0xFF);
+
+        for unchecked in [false, true] {
+            // The cache holds the author's compute key before any bad read.
+            let mut cache = ComputeKeyCache::default();
+            assert_eq!(header, BatchHeader::read_le_with_cache(&exact[..], unchecked, &mut cache).unwrap());
+            for bytes in [&exact, &bad_challenge, &bad_compute_key] {
+                for end in [signature_at, signature_at + 1, signature_at + 65, signature_at + 96, bytes.len()] {
+                    if bytes == &exact && end == bytes.len() {
+                        continue;
+                    }
+                    let header_error =
+                        BatchHeader::<CurrentNetwork>::read_le_with_cache(&bytes[..end], unchecked, &mut cache)
+                            .unwrap_err();
+                    let signature_error =
+                        Signature::<CurrentNetwork>::read_le_with_unchecked(&bytes[signature_at..end], unchecked)
+                            .unwrap_err();
+                    assert_eq!(header_error.kind(), signature_error.kind());
+                    assert_eq!(header_error.to_string(), signature_error.to_string());
+                }
+            }
+            assert_eq!(cache.len(), 1);
+        }
+    }
+
+    /// Offset of the transmission-ID count: version, batch ID, author, round,
+    /// timestamp, committee ID.
+    fn transmission_count_offset() -> usize {
+        1 + Field::<CurrentNetwork>::size_in_bytes()
+            + Address::<CurrentNetwork>::size_in_bytes()
+            + 8
+            + 8
+            + Field::<CurrentNetwork>::size_in_bytes()
+    }
+
+    /// Repeats `entry` inside a count-prefixed run, bumping the count to match.
+    fn repeat_entry(bytes: &[u8], count_at: usize, count_width: usize, entry_at: usize, entry_len: usize) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        let count = match count_width {
+            2 => u16::from_le_bytes([bytes[count_at], bytes[count_at + 1]]) as u64,
+            _ => u32::from_le_bytes([bytes[count_at], bytes[count_at + 1], bytes[count_at + 2], bytes[count_at + 3]])
+                as u64,
+        };
+        match count_width {
+            2 => out[count_at..count_at + 2].copy_from_slice(&(u16::try_from(count).unwrap() + 1).to_le_bytes()),
+            _ => out[count_at..count_at + 4].copy_from_slice(&(u32::try_from(count).unwrap() + 1).to_le_bytes()),
+        }
+        let entry = bytes[entry_at..entry_at + entry_len].to_vec();
+        out.splice(entry_at + entry_len..entry_at + entry_len, entry);
+        out
+    }
+
+    #[test]
+    fn test_duplicate_transmission_id_is_rejected() {
+        let rng = &mut TestRng::default();
+        let header = crate::test_helpers::sample_batch_header(rng);
+        let exact = header.to_bytes_le().unwrap();
+
+        // The honest encoding must keep working, or the rejection below would be
+        // refusing our own output.
+        assert_eq!(header, BatchHeader::read_le(&exact[..]).unwrap());
+
+        let first = header.transmission_ids().iter().next().expect("a sampled header has transmission IDs");
+        let first_len = first.to_bytes_le().unwrap().len();
+        let padded = repeat_entry(&exact, transmission_count_offset(), 4, transmission_count_offset() + 4, first_len);
+        assert_ne!(padded, exact);
+
+        // A repeat is absorbed by the set before the batch ID is computed, so it
+        // leaves the batch ID and the signature intact. Only the bytes differ.
+        assert!(
+            BatchHeader::<CurrentNetwork>::read_le(&padded[..]).is_err(),
+            "a batch header repeating a transmission ID must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_duplicate_previous_certificate_id_is_rejected() {
+        let rng = &mut TestRng::default();
+        let header = crate::test_helpers::sample_batch_header_for_round(2, rng);
+        let exact = header.to_bytes_le().unwrap();
+        assert_eq!(header, BatchHeader::read_le(&exact[..]).unwrap());
+        assert!(!header.previous_certificate_ids().is_empty(), "round 2 must carry previous certificates");
+
+        // The previous-certificate count follows the transmission IDs, which are
+        // variable width, so its offset is measured rather than assumed.
+        let transmissions_len: usize = header.transmission_ids().iter().map(|id| id.to_bytes_le().unwrap().len()).sum();
+        let count_at = transmission_count_offset() + 4 + transmissions_len;
+        let field_len = Field::<CurrentNetwork>::size_in_bytes();
+        assert_eq!(
+            u16::from_le_bytes([exact[count_at], exact[count_at + 1]]) as usize,
+            header.previous_certificate_ids().len(),
+            "offset arithmetic is wrong if this fails"
+        );
+
+        let padded = repeat_entry(&exact, count_at, 2, count_at + 2, field_len);
+        assert_ne!(padded, exact);
+        assert!(
+            BatchHeader::<CurrentNetwork>::read_le(&padded[..]).is_err(),
+            "a batch header repeating a previous certificate ID must be rejected"
+        );
     }
 }

@@ -14,8 +14,6 @@
 // limitations under the License.
 
 #![allow(clippy::module_inception)]
-// #![cfg_attr(nightly, feature(doc_cfg, external_doc))]
-// #![cfg_attr(nightly, warn(missing_docs))]
 #![cfg_attr(test, allow(clippy::assertions_on_result_states))]
 #![doc = include_str!("../documentation/the_aleo_curves/00_overview.md")]
 
@@ -34,3 +32,23 @@ pub mod templates;
 #[cfg_attr(test, macro_use)]
 pub mod traits;
 pub use traits::*;
+
+/// Seals the curve traits. Only the types of this crate implement them.
+///
+/// ```compile_fail,E0277
+/// use snarkvm_curves::{
+///     ModelParameters,
+///     bls12_377::{Fq, Fr},
+/// };
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// struct Parameters;
+///
+/// impl ModelParameters for Parameters {
+///     type BaseField = Fq;
+///     type ScalarField = Fr;
+/// }
+/// ```
+mod sealed {
+    pub trait Sealed {}
+}

@@ -25,12 +25,11 @@ use crate::{
     },
 };
 use snarkvm_fields::{Field, PrimeField};
-use snarkvm_utilities::{cfg_into_iter, serialize::*};
+use snarkvm_utilities::{cfg_into_iter, serialize::*, timing_span};
 
 use anyhow::{Result, anyhow, ensure};
 
 use itertools::Itertools;
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 // This function converts a matrix output by Zexe's constraint infrastructure to
@@ -157,7 +156,7 @@ pub(crate) fn matrix_evals<F: PrimeField>(
     constraint_domain_elems: &[F],
     variable_domain_elems: &[F],
 ) -> Result<MatrixEvals<F>> {
-    let lde_evals_time = start_timer!(|| "Computing row, col and val evals");
+    let lde_evals_time = timing_span!("Computing row, col and val evals").entered();
 
     // We are computing the arithmetization of `matrix`, that is, row, col, val,
     // rowcol and rowcolval as documented in `MatrixArithmetization`. They
@@ -200,7 +199,7 @@ pub(crate) fn matrix_evals<F: PrimeField>(
         row_col_vals.push(F::zero());
     }
 
-    end_timer!(lde_evals_time);
+    drop(lde_evals_time);
 
     let row_evals_on_K = EvaluationsOnDomain::from_vec_and_domain(row_indices, *non_zero_domain);
     let col_evals_on_K = EvaluationsOnDomain::from_vec_and_domain(col_indices, *non_zero_domain);
@@ -240,25 +239,27 @@ impl<F: PrimeField> MatrixArithmetization<F> {
         label: &str,
         matrix_evals: &MatrixEvals<F>,
     ) -> Result<MatrixArithmetization<F>> {
-        let interpolate_time = start_timer!(|| "Interpolating on K");
-        let non_zero_domain = matrix_evals.domain()?;
-        let row = matrix_evals.row.clone().interpolate();
-        let col = matrix_evals.col.clone().interpolate();
-        let row_col = if let Some(row_col) = matrix_evals.row_col.as_ref() {
-            row_col.clone().interpolate()
-        } else {
-            ensure!(matrix_evals.row.evaluations.len() == matrix_evals.col.evaluations.len());
-            let row_col_evals: Vec<F> = matrix_evals
-                .row
-                .evaluations
-                .iter()
-                .zip_eq(&matrix_evals.col.evaluations)
-                .map(|(&r, &c)| r * c)
-                .collect();
-            EvaluationsOnDomain::<F>::from_vec_and_domain(row_col_evals, non_zero_domain).interpolate()
+        let (row, col, row_col, row_col_val) = {
+            let _interpolate_time = timing_span!("Interpolating on K").entered();
+            let non_zero_domain = matrix_evals.domain()?;
+            let row = matrix_evals.row.clone().interpolate();
+            let col = matrix_evals.col.clone().interpolate();
+            let row_col = if let Some(row_col) = matrix_evals.row_col.as_ref() {
+                row_col.clone().interpolate()
+            } else {
+                ensure!(matrix_evals.row.evaluations.len() == matrix_evals.col.evaluations.len());
+                let row_col_evals: Vec<F> = matrix_evals
+                    .row
+                    .evaluations
+                    .iter()
+                    .zip_eq(&matrix_evals.col.evaluations)
+                    .map(|(&r, &c)| r * c)
+                    .collect();
+                EvaluationsOnDomain::<F>::from_vec_and_domain(row_col_evals, non_zero_domain).interpolate()
+            };
+            let row_col_val = matrix_evals.row_col_val.clone().interpolate();
+            (row, col, row_col, row_col_val)
         };
-        let row_col_val = matrix_evals.row_col_val.clone().interpolate();
-        end_timer!(interpolate_time);
 
         let mut labels = AHPForR1CS::<F, SM>::index_polynomial_labels_single(label, id);
         ensure!(labels.len() == 4);

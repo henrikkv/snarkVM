@@ -17,8 +17,8 @@
 #![allow(clippy::too_many_arguments)]
 #![warn(clippy::cast_possible_truncation)]
 
-#[cfg(all(feature = "dev_skip_checks", not(feature = "test_consensus_heights")))]
-compile_error!("feature \"dev_skip_checks\" requires feature \"test_consensus_heights\".");
+#[cfg(all(feature = "dev_skip_checks", not(feature = "dev-network")))]
+compile_error!("feature \"dev_skip_checks\" requires feature \"dev-network\".");
 
 #[cfg(feature = "account")]
 pub use snarkvm_console_account as account;
@@ -40,8 +40,9 @@ pub use snarkvm_console_types as types;
 
 pub mod prelude {
     #[cfg(feature = "network")]
+    #[doc(no_inline)]
     pub use crate::network::prelude::*;
 }
 
-#[cfg(all(feature = "filesystem", target_arch = "wasm32"))]
-compile_error!("Filesystem feature is not supported on wasm32");
+#[cfg(all(feature = "filesystem", target_family = "wasm"))]
+compile_error!("Filesystem feature is not supported on wasm targets");

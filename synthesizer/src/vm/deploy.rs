@@ -166,9 +166,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         // Compute the deployment.
-        let timer = timer!("VM::deploy_raw");
+        let timer = timing_span!("VM::deploy_raw").entered();
         let result = process!(self, logic);
-        finish!(timer, "Compute the deployment");
+        timing_event!("Compute the deployment");
+        drop(timer);
         result
     }
 
@@ -186,9 +187,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }};
         }
 
-        let timer = timer!("VM::deploy_raw_proofless");
+        let _timer = timing_span!("VM::deploy_raw_proofless").entered();
         let result = process_simulate!(self, logic);
-        finish!(timer, "Compute the deployment (proofless)");
+        timing_event!("Compute the deployment (proofless)");
         result
     }
 }

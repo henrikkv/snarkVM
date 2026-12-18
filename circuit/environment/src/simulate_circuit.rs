@@ -21,6 +21,8 @@ use std::sync::Arc;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SimulateCircuit;
 
+impl crate::sealed_circuit_environment::Sealed for SimulateCircuit {}
+
 impl Environment for SimulateCircuit {
     type Affine = <console::TestnetV0 as console::Environment>::Affine;
     type BaseField = <console::TestnetV0 as console::Environment>::Field;
@@ -153,6 +155,11 @@ impl Environment for SimulateCircuit {
 
     fn is_in_simulate_mode() -> bool {
         true
+    }
+
+    // The simulated circuit holds no state, so there is nothing to swap.
+    fn swap_circuit_state(_state: CircuitState<Self::BaseField>) -> CircuitState<Self::BaseField> {
+        CircuitState::fresh()
     }
 }
 

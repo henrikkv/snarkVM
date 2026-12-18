@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::cast_possible_truncation)]
 
 pub use modules::*;
 
@@ -30,7 +31,6 @@ pub mod modules {
     pub use snarkvm_circuit_environment as environment;
     pub use snarkvm_circuit_environment::{
         Assignment,
-        CanaryCircuit,
         Circuit,
         Eject,
         Environment,
@@ -57,5 +57,6 @@ pub mod traits {
 
 pub mod prelude {
     pub use crate::modules::*;
+    #[doc(no_inline)]
     pub use snarkvm_circuit_environment::prelude::*;
 }

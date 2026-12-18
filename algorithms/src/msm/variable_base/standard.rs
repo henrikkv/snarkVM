@@ -17,7 +17,6 @@ use snarkvm_curves::{AffineCurve, ProjectiveCurve};
 use snarkvm_fields::{One, PrimeField, Zero};
 use snarkvm_utilities::{BigInteger, cfg_into_iter};
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 fn update_buckets<G: AffineCurve>(
@@ -57,7 +56,7 @@ fn standard_window<G: AffineCurve>(
     }
 
     // We don't need the "zero" bucket, so we only have 2^c - 1 buckets
-    let window_size = if (w_start % c) != 0 { w_start % c } else { c };
+    let window_size = if !w_start.is_multiple_of(c) { w_start % c } else { c };
     let mut buckets = vec![G::Projective::zero(); (1 << window_size) - 1];
     scalars
         .iter()

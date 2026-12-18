@@ -44,7 +44,7 @@ use snarkvm_circuit_types::{
     Field,
     Group,
     Scalar,
-    environment::{Assignment, R1CS, SimulateCircuit, prelude::*},
+    environment::{Assignment, CircuitState, R1CS, SimulateCircuit, prelude::*},
 };
 
 use core::fmt;
@@ -82,6 +82,8 @@ thread_local! {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AleoSimulate;
+
+impl crate::sealed::Sealed for AleoSimulate {}
 
 impl Aleo for AleoSimulate {
     fn initialize_global_constants() {
@@ -322,6 +324,8 @@ impl Aleo for AleoSimulate {
     }
 }
 
+impl snarkvm_circuit_types::environment::sealed_circuit_environment::Sealed for AleoSimulate {}
+
 impl Environment for AleoSimulate {
     type Affine = <E as Environment>::Affine;
     type BaseField = <E as Environment>::BaseField;
@@ -459,6 +463,10 @@ impl Environment for AleoSimulate {
 
     fn is_in_simulate_mode() -> bool {
         E::is_in_simulate_mode()
+    }
+
+    fn swap_circuit_state(state: CircuitState<Self::BaseField>) -> CircuitState<Self::BaseField> {
+        E::swap_circuit_state(state)
     }
 }
 
